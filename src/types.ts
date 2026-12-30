@@ -16,6 +16,7 @@ export type BuildResult = {
 export type RunOutcome = {
   exit_code: number | null;
   timed_out: boolean;
+  cancelled: boolean;
 };
 
 export type RunChunk = {

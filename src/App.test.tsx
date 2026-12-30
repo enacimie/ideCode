@@ -6,6 +6,7 @@ import { webBackend } from "./backend/webBackend";
 afterEach(cleanup);
 
 beforeEach(async () => {
+  localStorage.clear();
   await webBackend.loadExample("zoologico");
 });
 
@@ -97,9 +98,39 @@ describe("App", () => {
     expect(screen.getByText("Archivo principal")).toBeTruthy();
   });
 
-  it("guarda con Ctrl+S desde cualquier parte", async () => {
+  it("Ctrl+S sin cambios informa de que no hay nada que guardar", async () => {
     await loadDemo();
     fireEvent.keyDown(window, { key: "s", ctrlKey: true });
-    await waitFor(() => expect(screen.getByText("Cambios guardados.")).toBeTruthy());
+    await waitFor(() => expect(screen.getByText("No hay cambios que guardar.")).toBeTruthy());
+  });
+
+  it("elimina un archivo desde el árbol pidiendo confirmación", async () => {
+    await loadDemo();
+    fireEvent.click(screen.getByRole("button", { name: "Eliminar Gato.java" }));
+    expect(screen.getByRole("dialog")).toBeTruthy();
+    expect(screen.getByText(/no se puede deshacer/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Eliminar" }));
+    await waitFor(() => expect(screen.queryByText("Gato.java")).toBeNull());
+    expect(screen.getByText("«Gato.java» eliminado.")).toBeTruthy();
+  });
+
+  it("renombra un archivo desde el árbol", async () => {
+    await loadDemo();
+    fireEvent.click(screen.getByRole("button", { name: "Renombrar Gato.java" }));
+    const input = screen.getByLabelText("Nuevo nombre de Gato.java");
+    fireEvent.change(input, { target: { value: "Michi.java" } });
+    fireEvent.submit(input.closest("form")!);
+    await waitFor(() => expect(screen.getByText("Michi.java")).toBeTruthy());
+    expect(screen.queryByText("Gato.java")).toBeNull();
+  });
+
+  it("restaura argumentos y punto de entrada de la última sesión", async () => {
+    localStorage.setItem(
+      "idecode.session.v1",
+      JSON.stringify({ args: "hola mundo", entry: "Main" }),
+    );
+    await loadDemo();
+    expect((screen.getByLabelText("Argumentos") as HTMLInputElement).value).toBe("hola mundo");
+    expect((screen.getByLabelText("Clase principal") as HTMLInputElement).value).toBe("Main");
   });
 });

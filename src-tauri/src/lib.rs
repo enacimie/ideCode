@@ -3,7 +3,8 @@ mod core;
 mod runner;
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use include_dir::{include_dir, Dir};
@@ -25,6 +26,10 @@ static EXAMPLES: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/../examples");
 
 #[derive(Default)]
 struct ProjectState(Mutex<Option<PathBuf>>);
+
+/// Flag de cancelación de la ejecución en curso, si la hay.
+#[derive(Default)]
+struct RunState(Arc<Mutex<Option<Arc<AtomicBool>>>>);
 
 #[derive(Serialize)]
 struct SourceEntry {
@@ -457,6 +462,75 @@ fn create_source(state: State<'_, ProjectState>, name: String) -> Result<SourceE
     })
 }
 
+fn plan_rename(
+    root: &Path,
+    path: &str,
+    new_name: &str,
+) -> Result<(PathBuf, PathBuf, String), String> {
+    let source = resolve(root, path)?;
+    if !source.is_file() {
+        return Err("El archivo que quieres renombrar ya no existe.".to_string());
+    }
+    let safe_name = validate_new_name(new_name)?;
+    let extension_of = |path: &Path| {
+        path.extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    };
+    let old_extension = extension_of(&source);
+    if extension_of(Path::new(&safe_name)) != old_extension {
+        return Err(format!(
+            "El nombre debe mantener la extensión .{old_extension}."
+        ));
+    }
+    let adapter = registry::for_extension(&safe_name)
+        .ok_or_else(|| format!("Extensión no reconocida en «{safe_name}»."))?;
+    adapter.validate_new_file(&safe_name)?;
+    let parent = source
+        .parent()
+        .ok_or_else(|| "Ruta inválida.".to_string())?;
+    let target = resolve(root, &parent.join(&safe_name).to_string_lossy())?;
+    if target.exists() {
+        return Err(format!("Ya existe «{safe_name}»."));
+    }
+    Ok((source, target, safe_name))
+}
+
+#[tauri::command]
+fn rename_source(
+    state: State<'_, ProjectState>,
+    path: String,
+    new_name: String,
+) -> Result<SourceEntry, String> {
+    let root = current_root(&state)?;
+    let (source, target, safe_name) = plan_rename(&root, &path, &new_name)?;
+    std::fs::rename(&source, &target).map_err(|error| error.to_string())?;
+    let bytes = std::fs::read(&target).map_err(|error| error.to_string())?;
+    let canonical_root = root.canonicalize().map_err(|error| error.to_string())?;
+    let relative = target
+        .strip_prefix(&canonical_root)
+        .unwrap_or(&target)
+        .to_string_lossy()
+        .replace('\\', "/");
+    Ok(SourceEntry {
+        path: target.to_string_lossy().into_owned(),
+        relative,
+        name: safe_name,
+        content: core::project::decode_source(bytes),
+    })
+}
+
+#[tauri::command]
+fn delete_source(state: State<'_, ProjectState>, path: String) -> Result<(), String> {
+    let root = current_root(&state)?;
+    let resolved = resolve(&root, &path)?;
+    if !resolved.is_file() {
+        return Err("El archivo que quieres eliminar ya no existe.".to_string());
+    }
+    std::fs::remove_file(resolved).map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 async fn compile_project(state: State<'_, ProjectState>) -> Result<BuildResult, String> {
     let root = current_root(&state)?;
@@ -497,34 +571,88 @@ async fn class_diagram(state: State<'_, ProjectState>) -> Result<DiagramResult, 
 async fn run_project(
     app: AppHandle,
     state: State<'_, ProjectState>,
+    runs: State<'_, RunState>,
     entry: Option<String>,
     args: Vec<String>,
 ) -> Result<RunOutcome, String> {
     let root = current_root(&state)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    *runs
+        .0
+        .lock()
+        .map_err(|_| "El estado de ejecución está bloqueado.".to_string())? = Some(cancel.clone());
+    let slot = runs.0.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let adapter = registry::for_project(&root)
-            .ok_or_else(|| "No hay adaptador para este proyecto.".to_string())?;
-        let project =
-            Project::load(&root, adapter.extensions()).map_err(|error| error.to_string())?;
-        let spec = adapter
-            .run_spec(&project, entry.as_deref(), &args)
-            .map_err(|error| error.to_string())?;
+        let result = (|| {
+            let adapter = registry::for_project(&root)
+                .ok_or_else(|| "No hay adaptador para este proyecto.".to_string())?;
+            let project =
+                Project::load(&root, adapter.extensions()).map_err(|error| error.to_string())?;
+            let spec = adapter
+                .run_spec(&project, entry.as_deref(), &args)
+                .map_err(|error| error.to_string())?;
 
-        let emitter = app.clone();
-        runner::run_streaming(&spec, Some(RUN_TIMEOUT), move |stream, line| {
-            let payload = RunChunk {
-                stream: match stream {
-                    Stream::Stdout => "stdout".to_string(),
-                    Stream::Stderr => "stderr".to_string(),
+            let emitter = app.clone();
+            runner::run_streaming_cancellable(
+                &spec,
+                Some(RUN_TIMEOUT),
+                &cancel,
+                move |stream, line| {
+                    let payload = RunChunk {
+                        stream: match stream {
+                            Stream::Stdout => "stdout".to_string(),
+                            Stream::Stderr => "stderr".to_string(),
+                        },
+                        line,
+                    };
+                    let _ = emitter.emit("run://output", payload);
                 },
-                line,
-            };
-            let _ = emitter.emit("run://output", payload);
-        })
-        .map_err(|error| error.to_string())
+            )
+            .map_err(|error| error.to_string())
+        })();
+        if let Ok(mut current) = slot.lock() {
+            *current = None;
+        }
+        result
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn stop_run(runs: State<'_, RunState>) -> Result<(), String> {
+    let current = runs
+        .0
+        .lock()
+        .map_err(|_| "El estado de ejecución está bloqueado.".to_string())?;
+    if let Some(flag) = current.as_ref() {
+        flag.store(true, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+fn prepare_root(path: &str) -> Result<PathBuf, String> {
+    let root = PathBuf::from(path)
+        .canonicalize()
+        .map_err(|_| "La carpeta del proyecto ya no existe.".to_string())?;
+    if !root.is_dir() {
+        return Err("La ruta guardada no es una carpeta.".to_string());
+    }
+    Ok(core::project::strip_verbatim(&root))
+}
+
+/// Reabre una carpeta conocida (p. ej. la de la última sesión) sin diálogo.
+#[tauri::command]
+async fn open_project(
+    state: State<'_, ProjectState>,
+    path: String,
+) -> Result<ProjectSnapshot, String> {
+    let root = prepare_root(&path)?;
+    *state
+        .0
+        .lock()
+        .map_err(|_| "El estado del proyecto está bloqueado.".to_string())? = Some(root.clone());
+    snapshot_async(root).await
 }
 
 #[tauri::command]
@@ -598,6 +726,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(ProjectState::default())
+        .manage(RunState::default())
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
@@ -609,15 +738,19 @@ pub fn run() {
             list_examples,
             select_project,
             current_project,
+            open_project,
             load_example,
             read_source,
             write_source,
             create_source,
+            rename_source,
+            delete_source,
             compile_project,
             class_diagram,
             generate_code,
             write_generated_files,
-            run_project
+            run_project,
+            stop_run
         ])
         .run(tauri::generate_context!())
         .expect("error while building tauri application");
@@ -712,6 +845,50 @@ mod tests {
         assert!(validate_new_name("../fuera.java").is_err());
         assert!(validate_new_name("sub/Clase.java").is_err());
         assert_eq!(validate_new_name("  Clase.java ").unwrap(), "Clase.java");
+    }
+
+    #[test]
+    fn rename_keeps_extension_validates_names_and_refuses_collisions() {
+        let root = std::env::temp_dir().join(format!("idecode-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Perro.java"), "class Perro {}\n").unwrap();
+        std::fs::write(root.join("Gato.java"), "class Gato {}\n").unwrap();
+        let perro = root.join("Perro.java").to_string_lossy().into_owned();
+
+        let (source, target, name) = plan_rename(&root, &perro, "Toby.java").unwrap();
+        assert_eq!(source, root.join("Perro.java"));
+        assert_eq!(target, root.join("Toby.java"));
+        assert_eq!(name, "Toby.java");
+
+        assert!(plan_rename(&root, &perro, "Gato.java").is_err());
+        assert!(plan_rename(&root, &perro, "Toby.py").is_err());
+        assert!(plan_rename(&root, &perro, "1Toby.java").is_err());
+        assert!(plan_rename(&root, &perro, "../fuera.java").is_err());
+        assert!(plan_rename(&root, &perro, "NUL.java").is_err());
+        assert!(plan_rename(
+            &root,
+            root.join("NoExiste.java").to_str().unwrap(),
+            "X.java"
+        )
+        .is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prepare_root_accepts_folders_and_rejects_missing_or_files() {
+        let root = std::env::temp_dir().join(format!("idecode-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("A.java"), "class A {}").unwrap();
+
+        let prepared = prepare_root(root.to_str().unwrap()).unwrap();
+        assert!(prepared.is_dir());
+        assert!(prepare_root(root.join("A.java").to_str().unwrap()).is_err());
+        assert!(prepare_root(root.join("NoExiste").to_str().unwrap()).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

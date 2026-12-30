@@ -14,6 +14,8 @@ function createFile(extension: string, typed: string) {
       extension={extension}
       onSelect={() => undefined}
       onCreate={onCreate}
+      onRename={() => undefined}
+      onDelete={() => undefined}
     />,
   );
   fireEvent.click(screen.getByRole("button", { name: "+ Nuevo" }));
@@ -45,6 +47,8 @@ describe("FileTree", () => {
         extension="py"
         onSelect={() => undefined}
         onCreate={() => undefined}
+        onRename={() => undefined}
+        onDelete={() => undefined}
       />,
     );
     fireEvent.click(screen.getByRole("button", { name: "+ Nuevo" }));
@@ -67,11 +71,68 @@ describe("FileTree con colisiones de nombre", () => {
         extension="java"
         onSelect={() => undefined}
         onCreate={() => undefined}
+        onRename={() => undefined}
+        onDelete={() => undefined}
       />,
     );
     expect(screen.getByText("a/Main.java")).toBeTruthy();
     expect(screen.getByText("b/Main.java")).toBeTruthy();
     expect(screen.getByText("Unico.java")).toBeTruthy();
     expect(screen.queryByText("Main.java")).toBeNull();
+  });
+});
+
+describe("FileTree con acciones por archivo", () => {
+  const files = [
+    {
+      path: "/p/Perro.java",
+      relative: "Perro.java",
+      name: "Perro.java",
+      content: "class Perro {}",
+    },
+  ];
+
+  function renderTree(
+    overrides: { onRename?: (p: string, n: string) => void; onDelete?: (p: string) => void } = {},
+  ) {
+    render(
+      <FileTree
+        files={files}
+        activePath={null}
+        dirty={new Set<string>()}
+        extension="java"
+        onSelect={() => undefined}
+        onCreate={() => undefined}
+        onRename={overrides.onRename ?? (() => undefined)}
+        onDelete={overrides.onDelete ?? (() => undefined)}
+      />,
+    );
+  }
+
+  it("renombra en línea y envía el nuevo nombre", () => {
+    const onRename = vi.fn();
+    renderTree({ onRename });
+    fireEvent.click(screen.getByRole("button", { name: "Renombrar Perro.java" }));
+    const input = screen.getByLabelText("Nuevo nombre de Perro.java");
+    expect((input as HTMLInputElement).value).toBe("Perro.java");
+    fireEvent.change(input, { target: { value: "Toby.java" } });
+    fireEvent.submit(input.closest("form")!);
+    expect(onRename).toHaveBeenCalledWith("/p/Perro.java", "Toby.java");
+  });
+
+  it("cancela el renombrado con Escape", () => {
+    const onRename = vi.fn();
+    renderTree({ onRename });
+    fireEvent.click(screen.getByRole("button", { name: "Renombrar Perro.java" }));
+    fireEvent.keyDown(screen.getByLabelText("Nuevo nombre de Perro.java"), { key: "Escape" });
+    expect(screen.queryByLabelText("Nuevo nombre de Perro.java")).toBeNull();
+    expect(onRename).not.toHaveBeenCalled();
+  });
+
+  it("pide eliminar el archivo", () => {
+    const onDelete = vi.fn();
+    renderTree({ onDelete });
+    fireEvent.click(screen.getByRole("button", { name: "Eliminar Perro.java" }));
+    expect(onDelete).toHaveBeenCalledWith("/p/Perro.java");
   });
 });

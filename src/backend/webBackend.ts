@@ -250,6 +250,10 @@ export const webBackend: Backend = {
     return current;
   },
 
+  async openProject(): Promise<ProjectSnapshot> {
+    throw new Error(DESKTOP_ONLY);
+  },
+
   async loadExample(example: string): Promise<ProjectSnapshot> {
     const next = projectFor(example);
     if (!next) {
@@ -308,6 +312,45 @@ export const webBackend: Backend = {
     return entry;
   },
 
+  async renameSource(path: string, rawName: string): Promise<SourceEntry> {
+    const file = current.files.find((candidate) => candidate.path === path);
+    if (!file) {
+      throw new Error(`No existe el archivo «${path}».`);
+    }
+    const name = rawName.trim();
+    if (!name) {
+      throw new Error("Escribe un nombre de archivo.");
+    }
+    if (name.includes("/") || name.includes("\\") || name.includes("..")) {
+      throw new Error("El nombre no puede contener rutas.");
+    }
+    const extensionOf = (value: string) => value.split(".").pop()?.toLowerCase() ?? "";
+    const oldExtension = extensionOf(file.name);
+    if (extensionOf(name) !== oldExtension) {
+      throw new Error(`El nombre debe mantener la extensión .${oldExtension}.`);
+    }
+    if (current.files.some((candidate) => candidate.path === name)) {
+      throw new Error(`Ya existe «${name}».`);
+    }
+    const stem = name.replace(/\.(java|py|kt)$/i, "");
+    const language = oldExtension === "py" ? "python" : oldExtension === "kt" ? "kotlin" : "java";
+    if (!validateStem(stem, language)) {
+      throw new Error(`«${stem}» no es un nombre válido en ${language}.`);
+    }
+    file.path = name;
+    file.relative = name;
+    file.name = name;
+    return { ...file };
+  },
+
+  async deleteSource(path: string): Promise<void> {
+    const index = current.files.findIndex((candidate) => candidate.path === path);
+    if (index === -1) {
+      throw new Error(`No existe el archivo «${path}».`);
+    }
+    current.files.splice(index, 1);
+  },
+
   async compile(): Promise<BuildResult> {
     return {
       success: false,
@@ -325,6 +368,10 @@ export const webBackend: Backend = {
 
   async run(): Promise<RunOutcome> {
     throw new Error(DESKTOP_ONLY);
+  },
+
+  async stopRun(): Promise<void> {
+    // En la demo web no hay procesos que detener.
   },
 
   async classDiagram(): Promise<DiagramResult> {

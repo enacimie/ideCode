@@ -34,6 +34,16 @@ describe("webBackend.run", () => {
       /solo está disponible en la aplicación de escritorio/i,
     );
   });
+
+  it("detener no falla aunque no haya procesos", async () => {
+    await expect(webBackend.stopRun()).resolves.toBeUndefined();
+  });
+
+  it("abrir carpetas necesita la app de escritorio", async () => {
+    await expect(webBackend.openProject("/tmp")).rejects.toThrow(
+      /solo está disponible en la aplicación de escritorio/i,
+    );
+  });
 });
 
 describe("webBackend con Kotlin", () => {
@@ -94,6 +104,28 @@ describe("webBackend.writeSource y createSource", () => {
 
   it("rechaza ejemplos inexistentes", async () => {
     await expect(webBackend.loadExample("no_existe")).rejects.toThrow("No existe el ejemplo");
+  });
+
+  it("renombra conservando el contenido y valida el destino", async () => {
+    await webBackend.loadExample("zoologico");
+    const entry = await webBackend.renameSource("Perro.java", "Toby.java");
+    expect(entry.name).toBe("Toby.java");
+    expect(entry.content).toContain("class Perro");
+    expect(await webBackend.readSource("Toby.java")).toContain("class Perro");
+    await expect(webBackend.renameSource("Toby.java", "Gato.java")).rejects.toThrow("Ya existe");
+    await expect(webBackend.renameSource("Toby.java", "Toby.py")).rejects.toThrow("extensión");
+    await expect(webBackend.renameSource("Toby.java", "1Toby.java")).rejects.toThrow(
+      "no es un nombre",
+    );
+    await expect(webBackend.renameSource("NoExiste.java", "X.java")).rejects.toThrow("No existe");
+  });
+
+  it("elimina archivos y rechaza los inexistentes", async () => {
+    await webBackend.loadExample("zoologico");
+    await webBackend.deleteSource("Gato.java");
+    const snapshot = await webBackend.currentProject();
+    expect(snapshot?.files.some((file) => file.name === "Gato.java")).toBe(false);
+    await expect(webBackend.deleteSource("Gato.java")).rejects.toThrow("No existe");
   });
 
   it("rechaza nombres que no son identificadores válidos en su lenguaje", async () => {

@@ -42,10 +42,14 @@ y la generación de diagramas ocurren en **Rust**; la interfaz es una capa fina 
   diseñador**: rueda del ratón para acercar alrededor del cursor, arrastre
   para desplazar, controles `+` / `−` / `Ajustar` / 100 % y ajuste automático
   del diagrama al panel.
-- Ejecución en streaming (salida y errores en vivo) con límite de tiempo y
-  limpieza del grupo de procesos completo al vencer.
+- Ejecución en streaming (salida y errores en vivo) con límite de tiempo,
+  botón «Detener» y limpieza del grupo de procesos completo al vencer.
+- La sesión (última carpeta, argumentos, punto de entrada y archivo activo)
+  se restaura al abrir la aplicación.
 - Ejemplos integrados que se descubren solos: cualquier carpeta bajo
   `examples/` aparece en el menú **Archivo ▸ Ejemplos**.
+- Crear, renombrar y eliminar archivos desde el árbol (eliminar pide
+  confirmación y avisa si hay cambios sin guardar).
 - Confirmación antes de cerrar si hay cambios sin guardar; `Ctrl+S` global.
 
 ## Requisitos
@@ -125,8 +129,6 @@ adaptan solos.
 
 ## Límites conocidos
 
-- No hay borrado ni renombrado de archivos desde la UI.
-- El estado (último proyecto, argumentos) no persiste entre sesiones.
 - En macOS, `Cmd+Q` no pasa por la confirmación de cambios sin guardar
   (el botón de cerrar de la ventana sí).
 - Los diagramas no muestran dependencias hacia tipos fuera del proyecto

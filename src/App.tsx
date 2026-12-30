@@ -3,6 +3,7 @@ import { backend } from "./backend";
 import { splitArgs } from "./args";
 import { ClassDesigner } from "./components/ClassDesigner";
 import { CloseDialog } from "./components/CloseDialog";
+import { ConfirmDialog } from "./components/ConfirmDialog";
 import { CodeEditor } from "./components/CodeEditor";
 import { DiagramPanel } from "./components/DiagramPanel";
 import { FileTree } from "./components/FileTree";
@@ -22,6 +23,23 @@ import type {
 import "./App.css";
 
 const RUN_TIMEOUT_SECONDS = 30;
+const SESSION_KEY = "idecode.session.v1";
+
+type Session = {
+  root?: string | null;
+  args?: string;
+  entry?: string;
+  activePath?: string | null;
+};
+
+function loadSession(): Session {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(SESSION_KEY) ?? "{}");
+    return typeof parsed === "object" && parsed !== null ? (parsed as Session) : {};
+  } catch {
+    return {};
+  }
+}
 
 function messageOf(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason);
@@ -34,6 +52,7 @@ export default function App() {
   const [diagnostics, setDiagnostics] = useState<Diagnostic[]>([]);
   const [lines, setLines] = useState<OutputLine[]>([]);
   const [running, setRunning] = useState(false);
+  const [compiling, setCompiling] = useState(false);
   const [outputTab, setOutputTab] = useState<OutputTab>("output");
   const [diagram, setDiagram] = useState<DiagramResult | null>(null);
   const [diagramStale, setDiagramStale] = useState(false);
@@ -45,10 +64,26 @@ export default function App() {
   const [languages, setLanguages] = useState<LanguageInfo[]>([]);
   const [examples, setExamples] = useState<ExampleInfo[]>([]);
   const [confirmClose, setConfirmClose] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState<{
+    path: string;
+    name: string;
+    unsaved: boolean;
+  } | null>(null);
   const [designerOpen, setDesignerOpen] = useState(false);
+  // Se lee una sola vez por instancia: el doble montaje de StrictMode no
+  // debe perder la sesión que el efecto de persistencia aún no ha reescrito.
+  const [initialSession] = useState(loadSession);
   const dirtyRef = useRef(dirty);
   dirtyRef.current = dirty;
   const runIdRef = useRef(0);
+  // Época del proyecto: descarta resultados de compilación/diagrama viejos.
+  const epochRef = useRef(0);
+  // Contenido tal como está en disco: deshacer hasta él limpia el «sin guardar».
+  const baselineRef = useRef<Map<string, string>>(new Map());
+
+  function resetBaseline(files: SourceEntry[]) {
+    baselineRef.current = new Map(files.map((file) => [file.path, file.content]));
+  }
   const saveRef = useRef<() => void>(() => undefined);
   saveRef.current = () => void handleSave();
 
@@ -103,15 +138,31 @@ export default function App() {
   }, [notice]);
 
   useEffect(() => {
+    if (typeof initialSession.args === "string") setArgs(initialSession.args);
+    if (typeof initialSession.entry === "string") setEntry(initialSession.entry);
     void backend
       .currentProject()
-      .then((snapshot) => {
+      .then(async (snapshot) => {
+        if (!snapshot && typeof initialSession.root === "string" && initialSession.root) {
+          snapshot = await backend.openProject(initialSession.root).catch(() => null);
+        }
         if (!snapshot) return;
+        resetBaseline(snapshot.files);
         setProject(snapshot);
-        setActivePath(snapshot.files[0]?.path ?? null);
+        const active = snapshot.files.find((file) => file.path === initialSession.activePath);
+        setActivePath(active?.path ?? snapshot.files[0]?.path ?? null);
       })
       .catch(() => undefined);
-  }, []);
+  }, [initialSession]);
+
+  useEffect(() => {
+    try {
+      const session: Session = { root: project?.root ?? null, args, entry, activePath };
+      localStorage.setItem(SESSION_KEY, JSON.stringify(session));
+    } catch {
+      // Almacenamiento no disponible: la sesión simplemente no persiste.
+    }
+  }, [project, args, entry, activePath]);
 
   const activeFile = project?.files.find((file) => file.path === activePath) ?? null;
   const language = languages.find((candidate) => candidate.id === project?.language);
@@ -129,19 +180,29 @@ export default function App() {
           }
         : current,
     );
-    setDirty((current) => new Set(current).add(path));
+    setDirty((current) => {
+      const next = new Set(current);
+      if (content === baselineRef.current.get(path)) {
+        next.delete(path);
+      } else {
+        next.add(path);
+      }
+      return next;
+    });
     setDiagramStale(true);
     setDiagnosticsStale(true);
   }
 
-  async function saveAll() {
-    if (!project) return;
+  async function saveAll(): Promise<number> {
+    if (!project) return 0;
     const pending = project.files.filter((file) => dirty.has(file.path));
-    if (pending.length === 0) return;
+    if (pending.length === 0) return 0;
     const saved: string[] = [];
     try {
       for (const file of pending) {
-        await backend.writeSource(file.path, file.content);
+        const content = file.content;
+        await backend.writeSource(file.path, content);
+        baselineRef.current.set(file.path, content);
         saved.push(file.path);
       }
     } finally {
@@ -155,6 +216,7 @@ export default function App() {
         });
       }
     }
+    return saved.length;
   }
 
   async function handleOpen() {
@@ -162,7 +224,9 @@ export default function App() {
       const snapshot = await backend.selectProject();
       if (!snapshot) return;
       runIdRef.current += 1;
+      epochRef.current += 1;
       setDesignerOpen(false);
+      resetBaseline(snapshot.files);
       setProject(snapshot);
       setActivePath(snapshot.files[0]?.path ?? null);
       setDirty(new Set());
@@ -182,7 +246,9 @@ export default function App() {
     try {
       const snapshot = await backend.loadExample(example);
       runIdRef.current += 1;
+      epochRef.current += 1;
       setDesignerOpen(false);
+      resetBaseline(snapshot.files);
       setProject(snapshot);
       setActivePath(snapshot.files[0]?.path ?? null);
       setDirty(new Set());
@@ -200,8 +266,12 @@ export default function App() {
 
   async function handleSave() {
     try {
-      await saveAll();
-      setNotice({ kind: "success", message: "Cambios guardados." });
+      const saved = await saveAll();
+      setNotice(
+        saved > 0
+          ? { kind: "success", message: "Cambios guardados." }
+          : { kind: "info", message: "No hay cambios que guardar." },
+      );
     } catch (error) {
       setNotice({ kind: "error", message: messageOf(error) });
     }
@@ -227,11 +297,14 @@ export default function App() {
   }
 
   async function handleCompile() {
-    if (!project) return;
+    if (!project || compiling) return;
+    const epoch = epochRef.current;
     setNotice(null);
+    setCompiling(true);
     try {
       await saveAll();
       const result = await backend.compile();
+      if (epochRef.current !== epoch) return;
       setDiagnostics(result.diagnostics);
       setDiagnosticsStale(false);
       if (result.success) {
@@ -243,11 +316,21 @@ export default function App() {
       }
     } catch (error) {
       setNotice({ kind: "error", message: messageOf(error) });
+    } finally {
+      setCompiling(false);
+    }
+  }
+
+  async function handleStop() {
+    try {
+      await backend.stopRun();
+    } catch (error) {
+      setNotice({ kind: "error", message: messageOf(error) });
     }
   }
 
   async function handleRun() {
-    if (!project || running) return;
+    if (!project || running || compiling) return;
     runIdRef.current += 1;
     const runId = runIdRef.current;
     setNotice(null);
@@ -263,7 +346,9 @@ export default function App() {
       // Si el alumno abrió otro proyecto durante la ejecución, ni la salida
       // ni el aviso de la ejecución vieja pertenecen al proyecto nuevo.
       if (runIdRef.current !== runId) return;
-      if (outcome.timed_out) {
+      if (outcome.cancelled) {
+        setNotice({ kind: "info", message: "Ejecución detenida." });
+      } else if (outcome.timed_out) {
         setNotice({
           kind: "error",
           message: `El programa superó ${RUN_TIMEOUT_SECONDS} s y se detuvo.`,
@@ -285,9 +370,11 @@ export default function App() {
 
   async function handleDiagram() {
     if (!project) return;
+    const epoch = epochRef.current;
     try {
       await saveAll();
       const result = await backend.classDiagram();
+      if (epochRef.current !== epoch) return;
       setDiagram(result);
       setDiagramStale(false);
     } catch (error) {
@@ -307,6 +394,16 @@ export default function App() {
 
   function handleGenerated(entries: SourceEntry[]) {
     if (entries.length === 0) return;
+    for (const entry of entries) {
+      baselineRef.current.set(entry.path, entry.content);
+    }
+    setDirty((current) => {
+      const next = new Set(current);
+      for (const entry of entries) {
+        next.delete(entry.path);
+      }
+      return next;
+    });
     setProject((current) => {
       if (!current) return current;
       const byPath = new Map(current.files.map((file) => [file.path, file]));
@@ -323,9 +420,78 @@ export default function App() {
     setDiagnosticsStale(true);
   }
 
+  async function handleRename(path: string, newName: string) {
+    try {
+      const entry = await backend.renameSource(path, newName);
+      const current = project?.files.find((file) => file.path === path);
+      const wasDirty = dirty.has(path);
+      // El rename no guarda: si había ediciones en memoria, se conservan.
+      const merged = wasDirty && current ? { ...entry, content: current.content } : entry;
+      baselineRef.current.delete(path);
+      baselineRef.current.set(entry.path, entry.content);
+      setDirty((currentDirty) => {
+        const next = new Set(currentDirty);
+        next.delete(path);
+        if (wasDirty) next.add(entry.path);
+        return next;
+      });
+      setProject((currentProject) =>
+        currentProject
+          ? {
+              ...currentProject,
+              files: currentProject.files
+                .map((file) => (file.path === path ? merged : file))
+                .sort((a, b) => a.relative.localeCompare(b.relative)),
+            }
+          : currentProject,
+      );
+      if (activePath === path) setActivePath(entry.path);
+      setDiagramStale(true);
+      setDiagnosticsStale(true);
+    } catch (error) {
+      setNotice({ kind: "error", message: messageOf(error) });
+    }
+  }
+
+  function requestDelete(path: string) {
+    const file = project?.files.find((candidate) => candidate.path === path);
+    if (!file) return;
+    setConfirmDelete({ path, name: file.name, unsaved: dirty.has(path) });
+  }
+
+  async function handleDeleteConfirmed() {
+    const target = confirmDelete;
+    setConfirmDelete(null);
+    if (!target) return;
+    try {
+      await backend.deleteSource(target.path);
+      baselineRef.current.delete(target.path);
+      setDirty((current) => {
+        const next = new Set(current);
+        next.delete(target.path);
+        return next;
+      });
+      const remaining = (project?.files ?? []).filter((file) => file.path !== target.path);
+      setProject((current) =>
+        current
+          ? { ...current, files: current.files.filter((file) => file.path !== target.path) }
+          : current,
+      );
+      if (activePath === target.path) {
+        setActivePath(remaining[0]?.path ?? null);
+      }
+      setDiagramStale(true);
+      setDiagnosticsStale(true);
+      setNotice({ kind: "info", message: `«${target.name}» eliminado.` });
+    } catch (error) {
+      setNotice({ kind: "error", message: messageOf(error) });
+    }
+  }
+
   async function handleCreate(name: string) {
     try {
       const file = await backend.createSource(name);
+      baselineRef.current.set(file.path, file.content);
       setProject((current) =>
         current
           ? {
@@ -348,6 +514,7 @@ export default function App() {
         project={project}
         examples={examples}
         running={running}
+        compiling={compiling}
         compileLabel={compileLabel}
         entryLabel={entryLabel}
         args={args}
@@ -357,6 +524,7 @@ export default function App() {
         onSave={() => void handleSave()}
         onCompile={() => void handleCompile()}
         onRun={() => void handleRun()}
+        onStop={() => void handleStop()}
         onDiagram={() => void handleDiagram()}
         onDesigner={() => setDesignerOpen(true)}
         onArgsChange={setArgs}
@@ -371,6 +539,8 @@ export default function App() {
           extension={extension}
           onSelect={setActivePath}
           onCreate={(name) => void handleCreate(name)}
+          onRename={(path, newName) => void handleRename(path, newName)}
+          onDelete={requestDelete}
         />
 
         <main className="center">
@@ -432,6 +602,19 @@ export default function App() {
       )}
 
       {notice && <div className={`notice ${notice.kind}`}>{notice.message}</div>}
+
+      {confirmDelete && (
+        <ConfirmDialog
+          title="Eliminar archivo"
+          message={
+            `¿Eliminar «${confirmDelete.name}»? Esta acción no se puede deshacer.` +
+            (confirmDelete.unsaved ? " Tiene cambios sin guardar que se perderán." : "")
+          }
+          confirmLabel="Eliminar"
+          onConfirm={() => void handleDeleteConfirmed()}
+          onCancel={() => setConfirmDelete(null)}
+        />
+      )}
 
       {confirmClose && (
         <CloseDialog

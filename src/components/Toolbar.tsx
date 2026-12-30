@@ -6,6 +6,7 @@ type Props = {
   project: ProjectSnapshot | null;
   examples: ExampleInfo[];
   running: boolean;
+  compiling: boolean;
   compileLabel: string;
   entryLabel: string;
   args: string;
@@ -15,6 +16,7 @@ type Props = {
   onSave: () => void;
   onCompile: () => void;
   onRun: () => void;
+  onStop: () => void;
   onDiagram: () => void;
   onDesigner: () => void;
   onArgsChange: (value: string) => void;
@@ -25,6 +27,7 @@ export function Toolbar({
   project,
   examples,
   running,
+  compiling,
   compileLabel,
   entryLabel,
   args,
@@ -34,12 +37,13 @@ export function Toolbar({
   onSave,
   onCompile,
   onRun,
+  onStop,
   onDiagram,
   onDesigner,
   onArgsChange,
   onEntryChange,
 }: Props) {
-  const disabled = !project || running;
+  const disabled = !project || running || compiling;
 
   return (
     <header className="toolbar">
@@ -89,11 +93,17 @@ export function Toolbar({
 
       <div className="toolbar-group">
         <button type="button" className="primary" onClick={onCompile} disabled={disabled}>
-          {compileLabel}
+          {compiling ? "Compilando…" : compileLabel}
         </button>
-        <button type="button" className="primary" onClick={onRun} disabled={disabled}>
-          {running ? "Ejecutando…" : "Ejecutar"}
-        </button>
+        {running ? (
+          <button type="button" className="danger" onClick={onStop}>
+            Detener
+          </button>
+        ) : (
+          <button type="button" className="primary" onClick={onRun} disabled={disabled}>
+            Ejecutar
+          </button>
+        )}
         <button type="button" onClick={onDiagram} disabled={disabled}>
           Diagrama de clases
         </button>

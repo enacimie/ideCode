@@ -32,6 +32,10 @@ export const tauriBackend: Backend = {
     return invoke<ProjectSnapshot | null>("current_project");
   },
 
+  openProject(path: string): Promise<ProjectSnapshot> {
+    return invoke<ProjectSnapshot>("open_project", { path });
+  },
+
   loadExample(example: string): Promise<ProjectSnapshot> {
     return invoke<ProjectSnapshot>("load_example", { example });
   },
@@ -46,6 +50,14 @@ export const tauriBackend: Backend = {
 
   createSource(name: string): Promise<SourceEntry> {
     return invoke<SourceEntry>("create_source", { name });
+  },
+
+  renameSource(path: string, newName: string): Promise<SourceEntry> {
+    return invoke<SourceEntry>("rename_source", { path, newName });
+  },
+
+  deleteSource(path: string): Promise<void> {
+    return invoke<void>("delete_source", { path });
   },
 
   compile(): Promise<BuildResult> {
@@ -63,6 +75,10 @@ export const tauriBackend: Backend = {
     } finally {
       unlisten();
     }
+  },
+
+  stopRun(): Promise<void> {
+    return invoke<void>("stop_run");
   },
 
   classDiagram(): Promise<DiagramResult> {

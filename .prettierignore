@@ -1,0 +1,7 @@
+# Generados o gestionados por otras herramientas: su formato no es nuestro.
+pnpm-lock.yaml
+src-tauri/target
+src-tauri/gen
+dist
+coverage
+.qwen

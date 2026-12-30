@@ -1,5 +1,6 @@
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,6 +22,7 @@ pub enum Stream {
 pub struct RunOutcome {
     pub exit_code: Option<i32>,
     pub timed_out: bool,
+    pub cancelled: bool,
 }
 
 enum Message {
@@ -33,6 +35,13 @@ pub const APPIMAGE_ENV_POLLUTION: &[&str] = &["PYTHONHOME", "PYTHONPATH", "LD_LI
 /// Líneas en vuelo antes de aplicar contrapresión a la salida del proceso.
 /// Si se supera, los hilos de lectura se bloquean y dejan de consumir el pipe.
 const RUN_OUTPUT_BUFFER: usize = 1024;
+
+/// Margen para drenar la salida tras matar el proceso.
+const KILL_GRACE: Duration = Duration::from_secs(5);
+
+/// Sondeo del bucle cuando hay cancelación: un programa silencioso debe
+/// poder detenerse sin esperar a que produzca una línea o venza el timeout.
+const CANCEL_POLL: Duration = Duration::from_millis(100);
 
 pub fn sanitize_child_env(command: &mut Command) {
     if std::env::var_os("APPDIR").is_some() {
@@ -49,6 +58,32 @@ fn strip_appimage_env(command: &mut Command) {
 pub fn run_streaming<F>(
     spec: &RunSpec,
     timeout: Option<Duration>,
+    on_line: F,
+) -> Result<RunOutcome, AdapterError>
+where
+    F: FnMut(Stream, String),
+{
+    run_streaming_inner(spec, timeout, None, on_line)
+}
+
+/// Como `run_streaming`, pero el proceso puede detenerse desde otro hilo
+/// marcando `cancel`: el bucle lo comprueba al menos cada 100 ms.
+pub fn run_streaming_cancellable<F>(
+    spec: &RunSpec,
+    timeout: Option<Duration>,
+    cancel: &AtomicBool,
+    on_line: F,
+) -> Result<RunOutcome, AdapterError>
+where
+    F: FnMut(Stream, String),
+{
+    run_streaming_inner(spec, timeout, Some(cancel), on_line)
+}
+
+fn run_streaming_inner<F>(
+    spec: &RunSpec,
+    timeout: Option<Duration>,
+    cancel: Option<&AtomicBool>,
     mut on_line: F,
 ) -> Result<RunOutcome, AdapterError>
 where
@@ -94,52 +129,66 @@ where
         thread::spawn(move || read_lines(BufReader::new(stderr), Stream::Stderr, stderr_sender));
 
     let mut timed_out = false;
+    let mut cancelled = false;
     let deadline = timeout.map(|duration| Instant::now() + duration);
     let mut finished = 0usize;
-    let kill_deadline = deadline.map(|d| d + Duration::from_secs(5));
+    let mut kill_grace: Option<Instant> = None;
 
     while finished < 2 {
-        let Some(limit) = deadline else {
-            // Sin timeout: espera bloqueante real, sin ciclos de espera.
-            match receiver.recv() {
+        if timed_out || cancelled {
+            // Tras matar el proceso, espera como máximo 5 s a que los
+            // hilos de lectura terminen; después sale aunque se atasquen.
+            let grace = kill_grace
+                .map(|end| end.saturating_duration_since(Instant::now()))
+                .unwrap_or(Duration::from_millis(100));
+            if grace.is_zero() {
+                break;
+            }
+            match receiver.recv_timeout(grace) {
                 Ok(Message::Line(stream, line)) => on_line(stream, line),
                 Ok(Message::Done) => finished += 1,
                 Err(_) => break,
             }
             continue;
-        };
-
-        if !limit.saturating_duration_since(Instant::now()).is_zero() {
-            match receiver.recv_timeout(limit.saturating_duration_since(Instant::now())) {
-                Ok(Message::Line(stream, line)) => on_line(stream, line),
-                Ok(Message::Done) => finished += 1,
-                Err(RecvTimeoutError::Timeout) => {
-                    timed_out = true;
-                    kill_tree(&mut child);
-                }
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
-            continue;
         }
 
-        if !timed_out {
+        let remaining = deadline.map(|limit| limit.saturating_duration_since(Instant::now()));
+        if remaining.is_some_and(|value| value.is_zero()) {
             timed_out = true;
             kill_tree(&mut child);
+            kill_grace = Some(Instant::now() + KILL_GRACE);
             continue;
         }
 
-        // Tras matar el proceso, espera como máximo 5 s a que los
-        // hilos de lectura terminen; después sale aunque se atasquen.
-        let grace = kill_deadline
-            .map(|end| end.saturating_duration_since(Instant::now()))
-            .unwrap_or(Duration::from_millis(100));
-        if grace.is_zero() {
-            break;
-        }
-        match receiver.recv_timeout(grace) {
+        let wait = match (remaining, cancel) {
+            (None, None) => {
+                // Sin timeout ni cancelación: espera bloqueante real.
+                match receiver.recv() {
+                    Ok(Message::Line(stream, line)) => on_line(stream, line),
+                    Ok(Message::Done) => finished += 1,
+                    Err(_) => break,
+                }
+                continue;
+            }
+            (Some(value), None) => value,
+            (value, Some(_)) => value.unwrap_or(CANCEL_POLL).min(CANCEL_POLL),
+        };
+
+        match receiver.recv_timeout(wait) {
             Ok(Message::Line(stream, line)) => on_line(stream, line),
             Ok(Message::Done) => finished += 1,
-            Err(_) => break,
+            Err(RecvTimeoutError::Timeout) => {
+                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    cancelled = true;
+                    kill_tree(&mut child);
+                    kill_grace = Some(Instant::now() + KILL_GRACE);
+                } else if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                    timed_out = true;
+                    kill_tree(&mut child);
+                    kill_grace = Some(Instant::now() + KILL_GRACE);
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
 
@@ -153,16 +202,24 @@ where
 
     // El hijo puede cerrar stdout/stderr y seguir vivo (p. ej. al daemonizarse):
     // los lectores terminarían pronto y un wait() bloqueante ignoraría el
-    // timeout. Con deadline se sondea try_wait y se mata el grupo al vencer.
-    let status = match deadline {
-        None => child
+    // timeout y la cancelación. Con deadline o cancel se sondea try_wait.
+    let status = if deadline.is_none() && cancel.is_none() {
+        child
             .wait()
-            .map_err(|error| AdapterError::Io(error.to_string()))?,
-        Some(limit) => loop {
+            .map_err(|error| AdapterError::Io(error.to_string()))?
+    } else {
+        loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) => {
-                    if Instant::now() >= limit {
+                    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                        cancelled = true;
+                        kill_tree(&mut child);
+                        break child
+                            .wait()
+                            .map_err(|error| AdapterError::Io(error.to_string()))?;
+                    }
+                    if deadline.is_some_and(|limit| Instant::now() >= limit) {
                         timed_out = true;
                         kill_tree(&mut child);
                         break child
@@ -173,12 +230,13 @@ where
                 }
                 Err(error) => return Err(AdapterError::Io(error.to_string())),
             }
-        },
+        }
     };
 
     Ok(RunOutcome {
         exit_code: status.code(),
         timed_out,
+        cancelled,
     })
 }
 
@@ -343,6 +401,66 @@ mod tests {
             run_streaming(&shell("exit 3"), Some(Duration::from_secs(5)), |_, _| {}).unwrap();
         assert_eq!(outcome.exit_code, Some(3));
         assert!(!outcome.timed_out);
+    }
+
+    #[test]
+    fn cancellation_stops_a_silent_process_quickly() {
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let trigger = flag.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            trigger.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let outcome = run_streaming_cancellable(
+            &shell("sleep 30"),
+            Some(Duration::from_secs(30)),
+            &flag,
+            |_, _| {},
+        )
+        .unwrap();
+        assert!(outcome.cancelled);
+        assert!(!outcome.timed_out);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "la cancelación tardó {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn cancellation_works_after_the_child_closes_its_pipes() {
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let trigger = flag.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            trigger.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let outcome = run_streaming_cancellable(
+            &shell("exec 1>&- 2>&-; sleep 30"),
+            Some(Duration::from_secs(30)),
+            &flag,
+            |_, _| {},
+        )
+        .unwrap();
+        assert!(outcome.cancelled);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn cancellation_works_without_a_timeout() {
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let trigger = flag.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            trigger.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let outcome =
+            run_streaming_cancellable(&shell("sleep 30"), None, &flag, |_, _| {}).unwrap();
+        assert!(outcome.cancelled);
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
