@@ -924,8 +924,11 @@ mod tests {
         let perro = root.join("Perro.java").to_string_lossy().into_owned();
 
         let (source, target, name) = plan_rename(&root, &perro, "Toby.java").unwrap();
-        assert_eq!(source, root.join("Perro.java"));
-        assert_eq!(target, root.join("Toby.java"));
+        // resolve() canonicaliza: en macOS /var es /private/var y en Windows
+        // aparece el prefijo \\?\; comparar contra la raíz canonicalizada.
+        let canonical_root = root.canonicalize().unwrap();
+        assert_eq!(source, canonical_root.join("Perro.java"));
+        assert_eq!(target, canonical_root.join("Toby.java"));
         assert_eq!(name, "Toby.java");
 
         assert!(plan_rename(&root, &perro, "Gato.java").is_err());

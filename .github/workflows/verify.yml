@@ -37,6 +37,10 @@ jobs:
         if: matrix.platform == 'ubuntu-latest'
         run: |
           sudo apt-get install -y openjdk-17-jdk-headless python3 unzip
+          # El runner trae un JDK más nuevo por defecto (p. ej. 25), que
+          # kotlinc 2.1.0 no sabe parsear; fijar JAVA_HOME y PATH al 17.
+          echo "JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64" >> "$GITHUB_ENV"
+          echo "/usr/lib/jvm/java-17-openjdk-amd64/bin" >> "$GITHUB_PATH"
           curl -sSLo /tmp/kotlin-compiler.zip https://github.com/JetBrains/kotlin/releases/download/v2.1.0/kotlin-compiler-2.1.0.zip
           sudo unzip -q /tmp/kotlin-compiler.zip -d /opt
           echo "/opt/kotlinc/bin" >> "$GITHUB_PATH"
