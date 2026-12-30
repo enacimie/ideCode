@@ -32,9 +32,34 @@ pub fn for_extension(name: &str) -> Option<&'static dyn LanguageAdapter> {
 }
 
 pub fn detected(root: &Path) -> Option<&'static dyn LanguageAdapter> {
+    // Un solo paseo contando por adaptador, con los mismos directorios
+    // ignorados que Project::load: node_modules o target no deben decidir
+    // el lenguaje del proyecto.
+    let mut counts = vec![0usize; adapters().len()];
+    for entry in WalkDir::new(root)
+        .max_depth(6)
+        .into_iter()
+        .filter_entry(|entry| entry.depth() == 0 || !super::project::is_ignored_dir(entry))
+        .filter_map(Result::ok)
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Some(extension) = entry.path().extension().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        for (index, adapter) in adapters().iter().enumerate() {
+            if adapter
+                .extensions()
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(extension))
+            {
+                counts[index] += 1;
+            }
+        }
+    }
     let mut best: Option<(&'static dyn LanguageAdapter, usize)> = None;
-    for adapter in adapters() {
-        let count = count_source_files(root, adapter.extensions());
+    for (adapter, count) in adapters().iter().zip(counts) {
         if count > 0 && best.is_none_or(|(_, previous)| count > previous) {
             best = Some((adapter.as_ref(), count));
         }
@@ -49,26 +74,6 @@ pub fn for_project(root: &Path) -> Option<&'static dyn LanguageAdapter> {
             .find(|adapter| adapter.id() == "java")
             .map(AsRef::as_ref)
     })
-}
-
-fn count_source_files(root: &Path, extensions: &[&str]) -> usize {
-    WalkDir::new(root)
-        .max_depth(6)
-        .into_iter()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_file())
-        .filter(|entry| {
-            entry
-                .path()
-                .extension()
-                .and_then(|value| value.to_str())
-                .is_some_and(|value| {
-                    extensions
-                        .iter()
-                        .any(|extension| extension.eq_ignore_ascii_case(value))
-                })
-        })
-        .count()
 }
 
 #[cfg(test)]
@@ -104,6 +109,29 @@ mod tests {
 
         assert!(detected(&root).is_none());
         assert_eq!(for_project(&root).map(|adapter| adapter.id()), Some("java"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detection_ignores_generated_and_hidden_directories() {
+        let root = std::env::temp_dir().join(format!("idecode-registry-nm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("node_modules").join("pkg")).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join("Main.java"), "class Main {}").unwrap();
+        for index in 0..3 {
+            std::fs::write(
+                root.join("node_modules")
+                    .join("pkg")
+                    .join(format!("m{index}.py")),
+                "x = 1\n",
+            )
+            .unwrap();
+        }
+        std::fs::write(root.join(".git").join("hook.py"), "x = 1\n").unwrap();
+
+        assert_eq!(detected(&root).map(|adapter| adapter.id()), Some("java"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

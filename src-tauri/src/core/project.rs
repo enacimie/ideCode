@@ -28,6 +28,19 @@ pub struct Project {
     pub sources: Vec<SourceFile>,
 }
 
+/// Decodifica un fuente: UTF-8 si es válido y Latin-1 como reserva (que
+/// siempre produce texto) en vez de ocultar el archivo al alumno.
+pub fn decode_source(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => error
+            .into_bytes()
+            .iter()
+            .map(|byte| *byte as char)
+            .collect(),
+    }
+}
+
 pub fn strip_verbatim(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
     if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
@@ -61,16 +74,7 @@ impl Project {
             let Ok(bytes) = fs::read(path) else {
                 continue;
             };
-            // Los ficheros que no son UTF-8 válido se decodifican como Latin-1
-            // (que siempre produce texto) en vez de ocultarlos del proyecto.
-            let content = match String::from_utf8(bytes) {
-                Ok(text) => text,
-                Err(error) => error
-                    .into_bytes()
-                    .iter()
-                    .map(|byte| *byte as char)
-                    .collect(),
-            };
+            let content = decode_source(bytes);
             let relative = path
                 .strip_prefix(&root)
                 .unwrap_or(path)
@@ -88,7 +92,7 @@ impl Project {
     }
 }
 
-fn is_ignored_dir(entry: &walkdir::DirEntry) -> bool {
+pub(crate) fn is_ignored_dir(entry: &walkdir::DirEntry) -> bool {
     entry.file_type().is_dir()
         && entry
             .file_name()

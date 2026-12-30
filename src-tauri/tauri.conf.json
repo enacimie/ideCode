@@ -26,7 +26,7 @@
     "category": "Development",
     "copyright": "Copyright © Eduardo Nacimiento-García y colaboradores de ideCode",
     "shortDescription": "Mini IDE modular para aprender a programar",
-    "longDescription": "ideCode es un entorno de desarrollo minimalista y modular pensado para el aula: editor con resaltado de sintaxis, compilación y comprobación de sintaxis, ejecución con argumentos y diagramas de clases generados automáticamente a partir del código, con soporte para Java y Python.",
+    "longDescription": "ideCode es un entorno de desarrollo minimalista y modular pensado para el aula: editor con resaltado de sintaxis, compilación y comprobación de sintaxis, ejecución con argumentos y diagramas de clases generados automáticamente a partir del código, con soporte para Java, Python y Kotlin.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

@@ -224,6 +224,12 @@ function sanitize(name: string): string {
   return cleaned.length > 0 ? cleaned : "_";
 }
 
+// Mermaid se traga «<…>» como HTML: los genéricos se escriben con «~»,
+// igual que en el diagrama del núcleo Rust (core/diagram.rs).
+function mermaidType(ty: string): string {
+  return ty.trim().replace(/[<>[\]]/g, "~");
+}
+
 export function visibilityMarker(visibility: Visibility): string {
   switch (visibility) {
     case "public":
@@ -259,7 +265,7 @@ export function buildMermaid(state: DesignerState): string {
     }
     for (const field of node.fields) {
       if (!field.name.trim()) continue;
-      const type = field.ty.trim() ? `${field.ty.trim()} ` : "";
+      const type = field.ty.trim() ? `${mermaidType(field.ty)} ` : "";
       lines.push(
         `        ${visibilityMarker(field.visibility)}${type}${sanitize(field.name)}${field.isStatic ? "$" : ""}`,
       );
@@ -269,10 +275,10 @@ export function buildMermaid(state: DesignerState): string {
       const params = method.params
         .filter((param) => param.name.trim())
         .map((param) =>
-          param.ty.trim() ? `${param.ty.trim()} ${param.name.trim()}` : param.name.trim(),
+          param.ty.trim() ? `${mermaidType(param.ty)} ${param.name.trim()}` : param.name.trim(),
         )
         .join(", ");
-      const returns = method.returnTy.trim() ? ` ${method.returnTy.trim()}` : "";
+      const returns = method.returnTy.trim() ? ` ${mermaidType(method.returnTy)}` : "";
       const marker = method.isStatic ? "$" : method.isAbstract ? "*" : "";
       lines.push(
         `        ${visibilityMarker(method.visibility)}${sanitize(method.name)}(${params})${returns}${marker}`,
@@ -463,6 +469,44 @@ function isDesignerState(value: unknown): value is DesignerState {
   return candidate.nodes.every(isDesignerNode) && candidate.edges.every(isDesignerEdge);
 }
 
+const VISIBILITIES: Visibility[] = ["public", "protected", "package", "private"];
+
+function isDesignerField(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  const field = value as Record<string, unknown>;
+  return (
+    typeof field.id === "string" &&
+    typeof field.name === "string" &&
+    typeof field.ty === "string" &&
+    VISIBILITIES.includes(field.visibility as Visibility) &&
+    typeof field.isStatic === "boolean" &&
+    typeof field.isFinal === "boolean"
+  );
+}
+
+function isDesignerParam(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  const param = value as Record<string, unknown>;
+  return (
+    typeof param.id === "string" && typeof param.name === "string" && typeof param.ty === "string"
+  );
+}
+
+function isDesignerMethod(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  const method = value as Record<string, unknown>;
+  return (
+    typeof method.id === "string" &&
+    typeof method.name === "string" &&
+    typeof method.returnTy === "string" &&
+    VISIBILITIES.includes(method.visibility as Visibility) &&
+    typeof method.isStatic === "boolean" &&
+    typeof method.isAbstract === "boolean" &&
+    Array.isArray(method.params) &&
+    method.params.every(isDesignerParam)
+  );
+}
+
 function isDesignerNode(value: unknown): boolean {
   if (typeof value !== "object" || value === null) return false;
   const node = value as Record<string, unknown>;
@@ -474,7 +518,9 @@ function isDesignerNode(value: unknown): boolean {
     typeof node.x === "number" &&
     typeof node.y === "number" &&
     Array.isArray(node.fields) &&
-    Array.isArray(node.methods)
+    node.fields.every(isDesignerField) &&
+    Array.isArray(node.methods) &&
+    node.methods.every(isDesignerMethod)
   );
 }
 
@@ -486,6 +532,7 @@ function isDesignerEdge(value: unknown): boolean {
     typeof edge.from === "string" &&
     typeof edge.to === "string" &&
     typeof edge.kind === "string" &&
+    edge.kind in RELATION_LABELS &&
     typeof edge.label === "string"
   );
 }

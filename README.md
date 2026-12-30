@@ -61,7 +61,7 @@ Para usar la aplicación (no para desarrollarla):
 
 Para desarrollarla:
 
-- [Node.js](https://nodejs.org) 20+ y [pnpm](https://pnpm.io) 10.
+- [Node.js](https://nodejs.org) 22+ y [pnpm](https://pnpm.io) 10.
 - [Rust](https://rustup.rs) estable.
 - Linux: dependencias de Tauri (`libwebkit2gtk-4.1-dev`, `libgtk-3-dev`,
   `libayatana-appindicator3-dev`, `librsvg2-dev`, `patchelf`…).
@@ -131,8 +131,6 @@ adaptan solos.
   (el botón de cerrar de la ventana sí).
 - Los diagramas no muestran dependencias hacia tipos fuera del proyecto
   (salvo superclases/interfaces, que aparecen como cajas externas).
-- En Windows, el timeout mata al proceso directo, no a todo su árbol
-  (en Unix muere el grupo completo).
 - En Kotlin, el punto de entrada debe ser un `fun main()` de nivel superior
   (no dentro de un `object` o clase con `@JvmStatic`).
 - El diseñador genera clases e interfaces; las asociaciones, agregaciones,

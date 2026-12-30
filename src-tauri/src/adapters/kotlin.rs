@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -10,7 +9,7 @@ use tree_sitter::{Node, Parser};
 use crate::core::adapter::{
     AdapterError, BuildResult, Diagnostic, LanguageAdapter, RunSpec, Severity,
 };
-use crate::core::diag::{shorten, sorted_unique};
+use crate::core::diag::{compile_timeout_diagnostic, shorten, sorted_unique};
 use crate::core::model::{
     module_model, ClassKind, ClassModel, EnumConstantModel, FieldModel, FunctionModel, MethodModel,
     Multiplicity, ParameterModel, Visibility,
@@ -116,27 +115,42 @@ impl LanguageAdapter for KotlinAdapter {
         fs::create_dir_all(&classes_dir)?;
 
         let kotlinc = kotlin_tool("kotlinc");
-        let mut command = Command::new(&kotlinc);
-        crate::runner::sanitize_child_env(&mut command);
-        command
-            .current_dir(&project.root)
-            .arg("-d")
-            .arg(&classes_dir);
-        for source in &project.sources {
-            command.arg(&source.path);
+        let mut args = vec!["-d".to_string(), classes_dir.to_string_lossy().into_owned()];
+        args.extend(
+            project
+                .sources
+                .iter()
+                .map(|source| source.path.to_string_lossy().into_owned()),
+        );
+        let spec = RunSpec {
+            program: kotlinc,
+            args,
+            cwd: project.root.clone(),
+            env: Vec::new(),
+        };
+        let (stdout, stderr, outcome) =
+            crate::runner::run_collecting(&spec, Some(crate::runner::COMPILE_TIMEOUT)).map_err(
+                |error| match error {
+                    AdapterError::ToolMissing { tool: missing, .. } => missing_tool(
+                        std::io::Error::new(std::io::ErrorKind::NotFound, "no encontrado"),
+                        Path::new(&missing),
+                    ),
+                    other => other,
+                },
+            )?;
+        if outcome.timed_out {
+            return Ok(BuildResult {
+                success: false,
+                diagnostics: vec![compile_timeout_diagnostic()],
+            });
         }
-
-        let output = command
-            .output()
-            .map_err(|error| missing_tool(error, &kotlinc))?;
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let success = outcome.exit_code == Some(0);
 
         let mut diagnostics = parse_kotlinc(&stderr, &project.root);
         if diagnostics.is_empty() {
             diagnostics = parse_kotlinc(&stdout, &project.root);
         }
-        if !output.status.success() && diagnostics.is_empty() {
+        if !success && diagnostics.is_empty() {
             if toolchain_crash(&stderr) {
                 diagnostics.push(Diagnostic {
                     severity: Severity::Note,
@@ -162,7 +176,7 @@ impl LanguageAdapter for KotlinAdapter {
         }
 
         Ok(BuildResult {
-            success: output.status.success(),
+            success,
             diagnostics,
         })
     }
@@ -424,17 +438,28 @@ fn detect_entry(project: &Project) -> Result<String, AdapterError> {
     })
 }
 
+/// Nombre de la clase fachada tal como lo genera kotlinc: capitaliza la
+/// primera letra, sustituye los caracteres no identificadores por «_» y
+/// prefija «_» si el resultado no empieza por letra o «_»
+/// (`mi-app.kt` → `Mi_appKt`, `1app.kt` → `_1appKt`).
 fn facade_class(stem: &str) -> String {
     let mut characters = stem.chars();
-    match characters.next() {
-        Some(first) => {
-            let mut name = first.to_uppercase().collect::<String>();
-            name.push_str(characters.as_str());
-            name.push_str("Kt");
-            name
-        }
-        None => "MainKt".to_string(),
+    let Some(first) = characters.next() else {
+        return "MainKt".to_string();
+    };
+    let mut name: String = first.to_uppercase().collect();
+    if !name.starts_with(|character: char| character == '_' || character.is_alphabetic()) {
+        name.insert(0, '_');
     }
+    for character in characters {
+        name.push(if character == '_' || character.is_alphanumeric() {
+            character
+        } else {
+            '_'
+        });
+    }
+    name.push_str("Kt");
+    name
 }
 
 fn parse_project(project: &Project) -> Result<Vec<ClassModel>, AdapterError> {
@@ -1144,6 +1169,7 @@ mod tests {
     use super::*;
     use crate::core::project::SourceFile;
     use crate::runner::{self, Stream};
+    use std::process::Command;
     use std::time::Duration;
 
     const SAMPLE: &str = r#"
@@ -1492,6 +1518,20 @@ class Perro : Mascota(), Cerrable {
     }
 
     #[test]
+    fn sanitizes_facade_names_like_kotlinc_does() {
+        assert_eq!(facade_class("main"), "MainKt");
+        assert_eq!(facade_class("mi-app"), "Mi_appKt");
+        assert_eq!(facade_class("1app"), "_1appKt");
+        assert_eq!(facade_class("mi app"), "Mi_appKt");
+        assert_eq!(facade_class(""), "MainKt");
+
+        let project = project_with("mi-app.kt", "fun main() {}\n");
+        assert_eq!(detect_entry(&project).unwrap(), "Mi_appKt");
+        let project = project_with("1app.kt", "fun main() {}\n");
+        assert_eq!(detect_entry(&project).unwrap(), "_1appKt");
+    }
+
+    #[test]
     fn prefers_the_file_named_main() {
         let project = Project {
             root: PathBuf::from("/proyecto"),
@@ -1555,6 +1595,7 @@ class Perro : Mascota(), Cerrable {
             .output()
             .is_err()
         {
+            eprintln!("omitido: kotlinc no está instalado");
             return;
         }
 

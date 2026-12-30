@@ -149,6 +149,12 @@ fn resolve(root: &Path, path: &str) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
+/// Nombres de dispositivo reservados por Windows (con o sin extensión).
+const RESERVED_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
 fn validate_new_name(name: &str) -> Result<String, String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
@@ -157,7 +163,37 @@ fn validate_new_name(name: &str) -> Result<String, String> {
     if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
         return Err("El nombre no puede contener rutas.".to_string());
     }
+    if trimmed.contains(':') || trimmed.chars().any(char::is_control) || trimmed.ends_with('.') {
+        return Err("El nombre contiene caracteres no válidos.".to_string());
+    }
+    let stem = trimmed
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    if RESERVED_NAMES.contains(&stem.as_str()) {
+        return Err(format!("«{trimmed}» es un nombre reservado del sistema."));
+    }
     Ok(trimmed.to_string())
+}
+
+/// Escribe vía temporal + rename en el mismo directorio: un corte a media
+/// escritura no deja el archivo del alumno a medias.
+fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
+    let parent = path.parent().ok_or_else(|| "Ruta inválida.".to_string())?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| "Ruta inválida.".to_string())?;
+    let temp = parent.join(format!(
+        ".{}.tmp-{}",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
+    std::fs::write(&temp, content).map_err(|error| error.to_string())?;
+    std::fs::rename(&temp, path).map_err(|error| {
+        let _ = std::fs::remove_file(&temp);
+        error.to_string()
+    })
 }
 
 fn example_name(id: &str) -> String {
@@ -241,7 +277,7 @@ fn write_example_dir(dir: &Dir<'_>, prefix: &Path, root: &Path) -> Result<(), St
                 file.path().to_string_lossy()
             )
         })?;
-        std::fs::write(&path, contents).map_err(|error| error.to_string())?;
+        atomic_write(&path, contents)?;
     }
     for child in dir.dirs() {
         write_example_dir(child, prefix, root)?;
@@ -344,7 +380,9 @@ async fn load_example(
     state: State<'_, ProjectState>,
     example: String,
 ) -> Result<ProjectSnapshot, String> {
-    let root = example_root(&app, &example)?;
+    let root = tauri::async_runtime::spawn_blocking(move || example_root(&app, &example))
+        .await
+        .map_err(|error| error.to_string())??;
     *state
         .0
         .lock()
@@ -356,7 +394,8 @@ async fn load_example(
 fn read_source(state: State<'_, ProjectState>, path: String) -> Result<String, String> {
     let root = current_root(&state)?;
     let resolved = resolve(&root, &path)?;
-    std::fs::read_to_string(resolved).map_err(|error| error.to_string())
+    let bytes = std::fs::read(resolved).map_err(|error| error.to_string())?;
+    Ok(core::project::decode_source(bytes))
 }
 
 #[tauri::command]
@@ -367,7 +406,7 @@ fn write_source(
 ) -> Result<(), String> {
     let root = current_root(&state)?;
     let resolved = resolve(&root, &path)?;
-    std::fs::write(resolved, content).map_err(|error| error.to_string())
+    atomic_write(&resolved, &content)
 }
 
 fn plan_new_source(root: &Path, name: &str) -> Result<(PathBuf, String, String), String> {
@@ -408,7 +447,7 @@ fn create_source(state: State<'_, ProjectState>, name: String) -> Result<SourceE
     if path.exists() {
         return Err(format!("Ya existe «{safe_name}»."));
     }
-    std::fs::write(&path, template).map_err(|error| error.to_string())?;
+    atomic_write(&path, &template)?;
     let content = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
     Ok(SourceEntry {
         path: path.to_string_lossy().into_owned(),
@@ -535,7 +574,7 @@ fn write_generated_files(
 
     let mut written = Vec::new();
     for (path, file) in targets {
-        std::fs::write(&path, &file.content).map_err(|error| error.to_string())?;
+        atomic_write(&path, &file.content)?;
         let content = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
         let name = Path::new(&file.relative)
             .file_name()
@@ -673,6 +712,50 @@ mod tests {
         assert!(validate_new_name("../fuera.java").is_err());
         assert!(validate_new_name("sub/Clase.java").is_err());
         assert_eq!(validate_new_name("  Clase.java ").unwrap(), "Clase.java");
+    }
+
+    #[test]
+    fn refuses_reserved_device_names_and_invalid_characters() {
+        for name in [
+            "NUL.java",
+            "con.java",
+            "CON",
+            "aux.py",
+            "COM1.kt",
+            "lpt9.java",
+            "a:b.java",
+            "Clase.java.",
+        ] {
+            assert!(
+                validate_new_name(name).is_err(),
+                "debería rechazar «{name}»"
+            );
+        }
+        assert!(validate_new_name("Control.java").is_ok());
+        assert!(validate_new_name("auxiliar.py").is_ok());
+    }
+
+    #[test]
+    fn atomic_write_replaces_content_without_leaving_temporary_files() {
+        let root = std::env::temp_dir().join(format!("idecode-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("A.java");
+
+        atomic_write(&file, "class A {}\n").unwrap();
+        atomic_write(&file, "class A { int x; }\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "class A { int x; }\n"
+        );
+        let entries: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, ["A.java"]);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -880,6 +963,7 @@ mod tests {
             .output()
             .is_err()
         {
+            eprintln!("omitido: python3 no está instalado");
             return;
         }
 
@@ -972,6 +1056,7 @@ mod tests {
             .output()
             .is_err()
         {
+            eprintln!("omitido: javac no está instalado");
             return;
         }
 

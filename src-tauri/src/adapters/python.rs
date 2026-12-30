@@ -1,12 +1,11 @@
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use tree_sitter::{Node, Parser};
 
 use crate::core::adapter::{
     AdapterError, BuildResult, Diagnostic, LanguageAdapter, RunSpec, Severity,
 };
-use crate::core::diag::shorten;
+use crate::core::diag::{compile_timeout_diagnostic, shorten};
 use crate::core::model::{
     module_model, ClassKind, ClassModel, FieldModel, FunctionModel, MethodModel, Multiplicity,
     ParameterModel, Visibility,
@@ -117,24 +116,46 @@ impl LanguageAdapter for PythonAdapter {
         }
 
         let python = python_program();
-        let mut command = Command::new(&python);
-        crate::runner::sanitize_child_env(&mut command);
-        command
-            .arg("-B")
-            .arg("-c")
-            .arg(SYNTAX_CHECK_SCRIPT)
-            .env("PYTHONIOENCODING", "utf-8")
-            .env("PYTHONUTF8", "1");
-        for source in &project.sources {
-            command.arg(&source.path);
+        let mut args = vec![
+            "-B".to_string(),
+            "-c".to_string(),
+            SYNTAX_CHECK_SCRIPT.to_string(),
+        ];
+        args.extend(
+            project
+                .sources
+                .iter()
+                .map(|source| source.path.to_string_lossy().into_owned()),
+        );
+        let spec = RunSpec {
+            program: python,
+            args,
+            cwd: project.root.clone(),
+            env: vec![
+                ("PYTHONIOENCODING".to_string(), "utf-8".to_string()),
+                ("PYTHONUTF8".to_string(), "1".to_string()),
+            ],
+        };
+        let (_, stderr, outcome) =
+            crate::runner::run_collecting(&spec, Some(crate::runner::COMPILE_TIMEOUT)).map_err(
+                |error| match error {
+                    AdapterError::ToolMissing { tool: missing, .. } => missing_tool(
+                        std::io::Error::new(std::io::ErrorKind::NotFound, "no encontrado"),
+                        Path::new(&missing),
+                        "Python",
+                    ),
+                    other => other,
+                },
+            )?;
+        if outcome.timed_out {
+            return Ok(BuildResult {
+                success: false,
+                diagnostics: vec![compile_timeout_diagnostic()],
+            });
         }
-
-        let output = command
-            .output()
-            .map_err(|error| missing_tool(error, &python, "Python"))?;
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let success = outcome.exit_code == Some(0);
         let mut diagnostics = parse_python(&stderr, &project.root);
-        if !output.status.success() && diagnostics.is_empty() {
+        if !success && diagnostics.is_empty() {
             diagnostics.push(Diagnostic {
                 severity: Severity::Error,
                 message: if stderr.trim().is_empty() {
@@ -149,7 +170,7 @@ impl LanguageAdapter for PythonAdapter {
         }
 
         Ok(BuildResult {
-            success: output.status.success(),
+            success,
             diagnostics,
         })
     }
@@ -1101,6 +1122,7 @@ mod tests {
     use crate::runner::{self, Stream};
     use std::fs;
     use std::path::PathBuf;
+    use std::process::Command;
     use std::time::Duration;
 
     const SAMPLE: &str = r#"
@@ -1407,6 +1429,7 @@ class Perro(Animal):
     #[test]
     fn runs_a_python_example_when_an_interpreter_is_available() {
         if Command::new("python3").arg("--version").output().is_err() {
+            eprintln!("omitido: python3 no está instalado");
             return;
         }
 
@@ -1445,6 +1468,7 @@ class Perro(Animal):
     #[test]
     fn reports_syntax_errors_with_a_line_number() {
         if Command::new("python3").arg("--version").output().is_err() {
+            eprintln!("omitido: python3 no está instalado");
             return;
         }
 
@@ -1471,6 +1495,7 @@ class Perro(Animal):
     #[test]
     fn reports_every_broken_file_in_one_pass() {
         if Command::new("python3").arg("--version").output().is_err() {
+            eprintln!("omitido: python3 no está instalado");
             return;
         }
 
@@ -1502,6 +1527,7 @@ class Perro(Animal):
     #[test]
     fn syntax_check_does_not_pollute_the_project() {
         if Command::new("python3").arg("--version").output().is_err() {
+            eprintln!("omitido: python3 no está instalado");
             return;
         }
 
@@ -1544,6 +1570,7 @@ class Perro(Animal):
     #[test]
     fn a_nested_entry_imports_from_the_project_root() {
         if Command::new("python3").arg("--version").output().is_err() {
+            eprintln!("omitido: python3 no está instalado");
             return;
         }
 

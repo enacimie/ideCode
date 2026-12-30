@@ -1428,6 +1428,7 @@ mod tests {
                 .output()
                 .is_err()
             {
+                eprintln!("omitido: {tool} no está instalado");
                 continue;
             }
             let root = base.join(language);

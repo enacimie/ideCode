@@ -109,6 +109,27 @@ describe("buildMermaid", () => {
     expect(mermaid).toContain("Mascota <|.. Perro");
   });
 
+  it("escapa los genéricos para que Mermaid no se los trague como HTML", () => {
+    const state = emptyDesign();
+    const caja = createNode(state, "class");
+    caja.name = "Caja";
+    const items = createField();
+    items.name = "items";
+    items.ty = "List<Perro>";
+    caja.fields.push(items);
+    const todos = createMethod();
+    todos.name = "todos";
+    todos.returnTy = "Map<String, Perro>";
+    todos.params = parseParams("filtro: List<Perro>");
+    caja.methods.push(todos);
+    state.nodes.push(caja);
+
+    const mermaid = buildMermaid(state);
+    expect(mermaid).toContain("-List~Perro~ items");
+    expect(mermaid).toContain("+todos(List~Perro~ filtro) Map~String, Perro~");
+    expect(mermaid).not.toContain("<Perro>");
+  });
+
   it("etiqueta las relaciones no jerárquicas", () => {
     const state = emptyDesign();
     const dueno = createNode(state, "class");
@@ -274,5 +295,40 @@ describe("loadDesign con datos corruptos", () => {
     expect(loadDesign()).toBeNull();
     saveDesign(emptyDesign());
     expect(loadDesign()).toEqual({ nodes: [], edges: [] });
+  });
+
+  it("descarta miembros y relaciones corruptos dentro de nodos válidos", async () => {
+    const { loadDesign, saveDesign } = await import("./model");
+    const node = createNode(emptyDesign(), "class");
+    const base = { ...node, fields: [], methods: [] };
+
+    localStorage.setItem(
+      "idecode.designer.v1",
+      JSON.stringify({ nodes: [{ ...base, fields: [42] }], edges: [] }),
+    );
+    expect(loadDesign()).toBeNull();
+
+    localStorage.setItem(
+      "idecode.designer.v1",
+      JSON.stringify({ nodes: [{ ...base, methods: [{ id: "m" }] }], edges: [] }),
+    );
+    expect(loadDesign()).toBeNull();
+
+    localStorage.setItem(
+      "idecode.designer.v1",
+      JSON.stringify({
+        nodes: [base],
+        edges: [{ id: "e", from: "a", to: "b", kind: "inventada", label: "" }],
+      }),
+    );
+    expect(loadDesign()).toBeNull();
+
+    const field = createField();
+    const method = createMethod();
+    saveDesign({
+      nodes: [{ ...base, fields: [field], methods: [method] }],
+      edges: [],
+    });
+    expect(loadDesign()).not.toBeNull();
   });
 });

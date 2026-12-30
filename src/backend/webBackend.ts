@@ -21,6 +21,137 @@ const modules = import.meta.glob("../../examples/*/*.{java,py,kt}", {
 const DESKTOP_ONLY =
   "Esta función solo está disponible en la aplicación de escritorio. Arranca con «pnpm tauri dev».";
 
+const KEYWORDS: Record<"java" | "kotlin" | "python", string[]> = {
+  java: [
+    "abstract",
+    "assert",
+    "boolean",
+    "break",
+    "byte",
+    "case",
+    "catch",
+    "char",
+    "class",
+    "const",
+    "continue",
+    "default",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "extends",
+    "final",
+    "finally",
+    "float",
+    "for",
+    "goto",
+    "if",
+    "implements",
+    "import",
+    "instanceof",
+    "int",
+    "interface",
+    "long",
+    "native",
+    "new",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "return",
+    "short",
+    "static",
+    "strictfp",
+    "super",
+    "switch",
+    "synchronized",
+    "this",
+    "throw",
+    "throws",
+    "transient",
+    "try",
+    "void",
+    "volatile",
+    "while",
+  ],
+  kotlin: [
+    "as",
+    "break",
+    "class",
+    "continue",
+    "do",
+    "else",
+    "false",
+    "for",
+    "fun",
+    "if",
+    "in",
+    "interface",
+    "is",
+    "null",
+    "object",
+    "package",
+    "return",
+    "super",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typealias",
+    "typeof",
+    "val",
+    "var",
+    "when",
+    "while",
+  ],
+  python: [
+    "False",
+    "None",
+    "True",
+    "and",
+    "as",
+    "assert",
+    "async",
+    "await",
+    "break",
+    "class",
+    "continue",
+    "def",
+    "del",
+    "elif",
+    "else",
+    "except",
+    "finally",
+    "for",
+    "from",
+    "global",
+    "if",
+    "import",
+    "in",
+    "is",
+    "lambda",
+    "nonlocal",
+    "not",
+    "or",
+    "pass",
+    "raise",
+    "return",
+    "try",
+    "while",
+    "with",
+    "yield",
+  ],
+};
+
+function validateStem(stem: string, language: "java" | "kotlin" | "python"): boolean {
+  const shape = language === "java" ? /^[\p{L}_$][\p{L}\p{N}_$]*$/u : /^[\p{L}_][\p{L}\p{N}_]*$/u;
+  return (
+    shape.test(stem) &&
+    !KEYWORDS[language].includes(stem) &&
+    !(language === "python" && stem === "__init__")
+  );
+}
+
 function languageOf(id: string): string {
   if (id.endsWith("_python")) return "python";
   if (id.endsWith("_kotlin")) return "kotlin";
@@ -140,21 +271,34 @@ export const webBackend: Backend = {
     file.content = content;
   },
 
-  async createSource(name: string): Promise<SourceEntry> {
+  async createSource(rawName: string): Promise<SourceEntry> {
+    const name = rawName.trim();
     const lower = name.toLowerCase();
-    if (current.files.some((file) => file.path === name)) {
-      throw new Error(`Ya existe «${name}».`);
+    if (!name) {
+      throw new Error("Escribe un nombre de archivo.");
     }
     if (name.includes("/") || name.includes("\\") || name.includes("..")) {
       throw new Error("El nombre no puede contener rutas.");
     }
+    if (current.files.some((file) => file.path === name)) {
+      throw new Error(`Ya existe «${name}».`);
+    }
     const stem = name.replace(/\.(java|py|kt)$/i, "");
     let content: string;
     if (lower.endsWith(".py")) {
+      if (!validateStem(stem, "python")) {
+        throw new Error(`«${stem}» no es un nombre de módulo válido en Python.`);
+      }
       content = `def ${stem}():\n    pass\n`;
     } else if (lower.endsWith(".kt")) {
+      if (!validateStem(stem, "kotlin")) {
+        throw new Error(`«${stem}» no es un nombre de clase válido en Kotlin.`);
+      }
       content = `class ${stem} {\n}\n`;
     } else if (lower.endsWith(".java")) {
+      if (!validateStem(stem, "java")) {
+        throw new Error(`«${stem}» no es un nombre de clase válido en Java.`);
+      }
       content = `public class ${stem} {\n}\n`;
     } else {
       throw new Error("Extensión no reconocida. Usa .java, .py o .kt.");

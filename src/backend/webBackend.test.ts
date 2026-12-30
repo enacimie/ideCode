@@ -95,4 +95,16 @@ describe("webBackend.writeSource y createSource", () => {
   it("rechaza ejemplos inexistentes", async () => {
     await expect(webBackend.loadExample("no_existe")).rejects.toThrow("No existe el ejemplo");
   });
+
+  it("rechaza nombres que no son identificadores válidos en su lenguaje", async () => {
+    await webBackend.loadExample("zoologico");
+    await expect(webBackend.createSource("mi modulo.py")).rejects.toThrow("módulo válido");
+    await expect(webBackend.createSource("__init__.py")).rejects.toThrow("módulo válido");
+    await expect(webBackend.createSource("class.java")).rejects.toThrow("clase válido");
+    await expect(webBackend.createSource("1Perro.java")).rejects.toThrow("clase válido");
+    await expect(webBackend.createSource("fun.kt")).rejects.toThrow("clase válido");
+    await expect(webBackend.createSource("  ")).rejects.toThrow("Escribe un nombre");
+    const entry = await webBackend.createSource("  Buena.java  ");
+    expect(entry.name).toBe("Buena.java");
+  });
 });

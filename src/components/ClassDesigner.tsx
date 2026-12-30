@@ -370,6 +370,13 @@ export function ClassDesigner({ project, onWritten, onClose }: Props) {
     const point = toWorld(event.clientX, event.clientY);
     dragRef.current = { id: node.id, offsetX: point.x - node.x, offsetY: point.y - node.y };
     setSelection({ type: "node", id: node.id });
+    // Sin captura, soltar el botón fuera del SVG dejaría el arrastre armado
+    // y el nodo seguiría al puntero al volver al lienzo.
+    try {
+      svgRef.current?.setPointerCapture(event.pointerId);
+    } catch {
+      // Entornos sin captura de puntero (jsdom).
+    }
   }
 
   function handlePointerMove(event: ReactPointerEvent) {

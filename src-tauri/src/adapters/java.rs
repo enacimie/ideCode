@@ -1,6 +1,5 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -9,7 +8,7 @@ use tree_sitter::{Node, Parser};
 use crate::core::adapter::{
     AdapterError, BuildResult, Diagnostic, LanguageAdapter, RunSpec, Severity,
 };
-use crate::core::diag::shorten;
+use crate::core::diag::{compile_timeout_diagnostic, shorten};
 use crate::core::model::{
     ClassKind, ClassModel, EnumConstantModel, FieldModel, MethodModel, Multiplicity,
     ParameterModel, Visibility,
@@ -110,29 +109,48 @@ impl LanguageAdapter for JavaAdapter {
         fs::create_dir_all(&classes_dir)?;
 
         let javac = tool("javac");
-        let mut command = Command::new(&javac);
-        crate::runner::sanitize_child_env(&mut command);
-        command
-            .current_dir(&project.root)
-            .arg("-d")
-            .arg(&classes_dir)
-            .arg("-encoding")
-            .arg("UTF-8");
-        for source in &project.sources {
-            command.arg(&source.path);
+        let mut args = vec![
+            "-d".to_string(),
+            classes_dir.to_string_lossy().into_owned(),
+            "-encoding".to_string(),
+            "UTF-8".to_string(),
+        ];
+        args.extend(
+            project
+                .sources
+                .iter()
+                .map(|source| source.path.to_string_lossy().into_owned()),
+        );
+        let spec = RunSpec {
+            program: javac,
+            args,
+            cwd: project.root.clone(),
+            env: Vec::new(),
+        };
+        let (stdout, stderr, outcome) =
+            crate::runner::run_collecting(&spec, Some(crate::runner::COMPILE_TIMEOUT)).map_err(
+                |error| match error {
+                    AdapterError::ToolMissing { tool: missing, .. } => missing_tool(
+                        std::io::Error::new(std::io::ErrorKind::NotFound, "no encontrado"),
+                        Path::new(&missing),
+                        "Java",
+                    ),
+                    other => other,
+                },
+            )?;
+        if outcome.timed_out {
+            return Ok(BuildResult {
+                success: false,
+                diagnostics: vec![compile_timeout_diagnostic()],
+            });
         }
-
-        let output = command
-            .output()
-            .map_err(|error| missing_tool(error, &javac, "Java"))?;
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let success = outcome.exit_code == Some(0);
 
         let mut diagnostics = parse_javac(&stderr, &project.root);
         if diagnostics.is_empty() {
             diagnostics = parse_javac(&stdout, &project.root);
         }
-        if !output.status.success() && diagnostics.is_empty() {
+        if !success && diagnostics.is_empty() {
             let message = if stderr.trim().is_empty() {
                 "La compilación falló.".to_string()
             } else {
@@ -148,7 +166,7 @@ impl LanguageAdapter for JavaAdapter {
         }
 
         Ok(BuildResult {
-            success: output.status.success(),
+            success,
             diagnostics,
         })
     }
@@ -917,6 +935,7 @@ mod tests {
     use crate::core::project::SourceFile;
     use crate::runner::{self, Stream};
     use std::path::PathBuf;
+    use std::process::Command;
     use std::time::Duration;
 
     const SAMPLE: &str = r#"
@@ -1316,6 +1335,27 @@ record Punto(int x, int y) {}
     }
 
     #[test]
+    fn a_main_with_the_wrong_signature_is_not_an_entry_point() {
+        for source in [
+            "public class Hola { public static void main() {} }",
+            "public class Hola { public static int main(String[] args) { return 0; } }",
+            "public class Hola { static void main(String[] args) {} }",
+            "public class Hola { public static void main(int[] args) {} }",
+        ] {
+            let project = project_with("Hola.java", source);
+            assert!(
+                matches!(detect_entry(&project), Err(AdapterError::Invalid(_))),
+                "no debe elegirse un main inválido: {source}"
+            );
+        }
+        let project = project_with(
+            "Hola.java",
+            "public class Hola { public static void main(String... args) {} }",
+        );
+        assert_eq!(detect_entry(&project).unwrap(), "Hola");
+    }
+
+    #[test]
     fn reports_a_missing_main_class() {
         let project = project_with("Hola.java", "public class Hola {}");
         assert!(matches!(
@@ -1342,6 +1382,7 @@ record Punto(int x, int y) {}
             .output()
             .is_err()
         {
+            eprintln!("omitido: javac no está instalado");
             return;
         }
 
@@ -1400,6 +1441,7 @@ record Punto(int x, int y) {}
             .output()
             .is_err()
         {
+            eprintln!("omitido: javac no está instalado");
             return;
         }
 

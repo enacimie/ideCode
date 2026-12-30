@@ -48,6 +48,7 @@ export default function App() {
   const [designerOpen, setDesignerOpen] = useState(false);
   const dirtyRef = useRef(dirty);
   dirtyRef.current = dirty;
+  const runIdRef = useRef(0);
   const saveRef = useRef<() => void>(() => undefined);
   saveRef.current = () => void handleSave();
 
@@ -160,6 +161,7 @@ export default function App() {
     try {
       const snapshot = await backend.selectProject();
       if (!snapshot) return;
+      runIdRef.current += 1;
       setDesignerOpen(false);
       setProject(snapshot);
       setActivePath(snapshot.files[0]?.path ?? null);
@@ -179,6 +181,7 @@ export default function App() {
   async function handleExample(example: string) {
     try {
       const snapshot = await backend.loadExample(example);
+      runIdRef.current += 1;
       setDesignerOpen(false);
       setProject(snapshot);
       setActivePath(snapshot.files[0]?.path ?? null);
@@ -245,6 +248,8 @@ export default function App() {
 
   async function handleRun() {
     if (!project || running) return;
+    runIdRef.current += 1;
+    const runId = runIdRef.current;
     setNotice(null);
     setLines([]);
     setOutputTab("output");
@@ -252,8 +257,12 @@ export default function App() {
     try {
       await saveAll();
       const outcome = await backend.run(entry.trim() || null, splitArgs(args), (chunk) => {
+        if (runIdRef.current !== runId) return;
         setLines((current) => [...current, chunk]);
       });
+      // Si el alumno abrió otro proyecto durante la ejecución, ni la salida
+      // ni el aviso de la ejecución vieja pertenecen al proyecto nuevo.
+      if (runIdRef.current !== runId) return;
       if (outcome.timed_out) {
         setNotice({
           kind: "error",
@@ -327,6 +336,7 @@ export default function App() {
       );
       setActivePath(file.path);
       setDiagramStale(true);
+      setDiagnosticsStale(true);
     } catch (error) {
       setNotice({ kind: "error", message: messageOf(error) });
     }

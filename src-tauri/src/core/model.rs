@@ -135,10 +135,17 @@ impl ClassModel {
         self.name.split('.').next().unwrap_or(&self.name)
     }
 
+    /// Firma JVM real: `public static void main(String[] args)` (o varargs).
+    /// Un `main` estático con otra firma no es ejecutable y no debe elegirse.
     pub fn has_main(&self) -> bool {
-        self.methods
-            .iter()
-            .any(|method| method.name == "main" && method.is_static)
+        self.methods.iter().any(|method| {
+            method.name == "main"
+                && method.is_static
+                && method.visibility == Visibility::Public
+                && method.return_ty == "void"
+                && method.parameters.len() == 1
+                && matches!(method.parameters[0].ty.as_str(), "String[]" | "...String")
+        })
     }
 }
 

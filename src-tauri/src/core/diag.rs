@@ -5,6 +5,22 @@
 
 use std::path::Path;
 
+use super::adapter::{Diagnostic, Severity};
+
+/// Diagnóstico común cuando un compilador supera el tiempo límite.
+pub fn compile_timeout_diagnostic() -> Diagnostic {
+    Diagnostic {
+        severity: Severity::Error,
+        message: format!(
+            "La compilación superó {} s y se detuvo.",
+            crate::runner::COMPILE_TIMEOUT.as_secs()
+        ),
+        file: None,
+        line: None,
+        column: None,
+    }
+}
+
 /// Ruta relativa al proyecto para mostrar en un diagnóstico.
 ///
 /// Devuelve `None` si alguna ruta no existe o queda fuera del proyecto;

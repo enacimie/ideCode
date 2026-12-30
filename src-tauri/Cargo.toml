@@ -5,7 +5,6 @@ description = "Mini IDE modular para aprender a programar"
 authors = ["Eduardo Nacimiento-García <enacimie@ull.edu.es>"]
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/enacimie/ideCode"
-homepage = "https://github.com/enacimie/ideCode"
 readme = "../README.md"
 edition = "2021"
 default-run = "idecode"

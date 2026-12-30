@@ -150,14 +150,59 @@ where
         let _ = stdout_reader.join();
         let _ = stderr_reader.join();
     }
-    let status = child
-        .wait()
-        .map_err(|error| AdapterError::Io(error.to_string()))?;
+
+    // El hijo puede cerrar stdout/stderr y seguir vivo (p. ej. al daemonizarse):
+    // los lectores terminarían pronto y un wait() bloqueante ignoraría el
+    // timeout. Con deadline se sondea try_wait y se mata el grupo al vencer.
+    let status = match deadline {
+        None => child
+            .wait()
+            .map_err(|error| AdapterError::Io(error.to_string()))?,
+        Some(limit) => loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if Instant::now() >= limit {
+                        timed_out = true;
+                        kill_tree(&mut child);
+                        break child
+                            .wait()
+                            .map_err(|error| AdapterError::Io(error.to_string()))?;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => return Err(AdapterError::Io(error.to_string())),
+            }
+        },
+    };
 
     Ok(RunOutcome {
         exit_code: status.code(),
         timed_out,
     })
+}
+
+/// Timeout para compiladores: kotlinc en frío puede tardar mucho más que una
+/// ejecución, pero nunca debe colgar el comando sin retorno.
+pub const COMPILE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Ejecuta un proceso con timeout y recoge su salida completa por stream.
+/// Pensado para compiladores, cuyos diagnósticos se parsean del texto.
+pub fn run_collecting(
+    spec: &RunSpec,
+    timeout: Option<Duration>,
+) -> Result<(String, String, RunOutcome), AdapterError> {
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    let outcome = run_streaming(spec, timeout, |stream, line| {
+        let target = match stream {
+            Stream::Stdout => &mut stdout,
+            Stream::Stderr => &mut stderr,
+        };
+        target.push_str(&line);
+        target.push('\n');
+    })?;
+    Ok((stdout, stderr, outcome))
 }
 
 fn kill_tree(child: &mut Child) {
@@ -298,6 +343,43 @@ mod tests {
             run_streaming(&shell("exit 3"), Some(Duration::from_secs(5)), |_, _| {}).unwrap();
         assert_eq!(outcome.exit_code, Some(3));
         assert!(!outcome.timed_out);
+    }
+
+    #[test]
+    fn timeout_still_applies_when_the_child_closes_its_pipes() {
+        let started = Instant::now();
+        let outcome = run_streaming(
+            &shell("exec 1>&- 2>&-; sleep 30"),
+            Some(Duration::from_millis(300)),
+            |_, _| {},
+        )
+        .unwrap();
+        assert!(outcome.timed_out);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "el timeout no se aplicó tras cerrarse los pipes: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn collecting_gathers_both_streams_and_the_exit_code() {
+        let (stdout, stderr, outcome) = run_collecting(
+            &shell("printf 'uno\\ndos\\n'; printf 'fallo\\n' 1>&2; exit 3"),
+            Some(Duration::from_secs(5)),
+        )
+        .unwrap();
+        assert_eq!(stdout, "uno\ndos\n");
+        assert_eq!(stderr, "fallo\n");
+        assert_eq!(outcome.exit_code, Some(3));
+        assert!(!outcome.timed_out);
+    }
+
+    #[test]
+    fn collecting_reports_timeouts() {
+        let (_, _, outcome) =
+            run_collecting(&shell("sleep 30"), Some(Duration::from_millis(200))).unwrap();
+        assert!(outcome.timed_out);
     }
 
     #[test]
