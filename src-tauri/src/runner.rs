@@ -291,29 +291,58 @@ fn kill_tree(child: &mut Child) {
     let _ = child.kill();
 }
 
+/// Una línea sin salto de más de 1 MiB se trocea: un programa que imprime
+/// gigabytes de un tirón no debe agotar la memoria del IDE.
+const MAX_LINE_BYTES: usize = 1 << 20;
+
 fn read_lines<R: Read>(
     mut reader: BufReader<R>,
     stream: Stream,
     sender: mpsc::SyncSender<Message>,
 ) {
-    let mut buffer = Vec::new();
+    let mut buffer: Vec<u8> = Vec::new();
     loop {
-        buffer.clear();
-        match reader.read_until(b'\n', &mut buffer) {
-            Ok(0) => break,
-            Ok(_) => {
-                if buffer.last() == Some(&b'\n') {
-                    buffer.pop();
-                    if buffer.last() == Some(&b'\r') {
-                        buffer.pop();
-                    }
-                }
-                let line = String::from_utf8_lossy(&buffer).into_owned();
-                if sender.send(Message::Line(stream, line)).is_err() {
+        let mut newline = false;
+        let mut eof = false;
+        while buffer.len() < MAX_LINE_BYTES {
+            let available = match reader.fill_buf() {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    eof = true;
                     break;
                 }
+            };
+            if available.is_empty() {
+                eof = true;
+                break;
             }
-            Err(_) => break,
+            let window = &available[..available.len().min(MAX_LINE_BYTES - buffer.len())];
+            match window.iter().position(|&byte| byte == b'\n') {
+                Some(position) => {
+                    buffer.extend_from_slice(&window[..position]);
+                    reader.consume(position + 1);
+                    newline = true;
+                    break;
+                }
+                None => {
+                    buffer.extend_from_slice(window);
+                    let consumed = window.len();
+                    reader.consume(consumed);
+                }
+            }
+        }
+        if newline && buffer.last() == Some(&b'\r') {
+            buffer.pop();
+        }
+        if !buffer.is_empty() || newline {
+            let line = String::from_utf8_lossy(&buffer).into_owned();
+            if sender.send(Message::Line(stream, line)).is_err() {
+                return;
+            }
+        }
+        buffer.clear();
+        if eof {
+            break;
         }
     }
     let _ = sender.send(Message::Done);
@@ -401,6 +430,33 @@ mod tests {
             run_streaming(&shell("exit 3"), Some(Duration::from_secs(5)), |_, _| {}).unwrap();
         assert_eq!(outcome.exit_code, Some(3));
         assert!(!outcome.timed_out);
+    }
+
+    #[test]
+    fn splits_giant_lines_without_newlines() {
+        let mut lines = Vec::new();
+        let outcome = run_streaming(
+            &shell("head -c 2097152 /dev/zero | tr '\\0' 'a'"),
+            Some(Duration::from_secs(10)),
+            |_, line| lines.push(line),
+        )
+        .unwrap();
+        assert_eq!(outcome.exit_code, Some(0));
+        assert!(lines.len() >= 2, "la línea gigante no se troceó");
+        assert!(lines.iter().all(|line| line.len() <= MAX_LINE_BYTES));
+        assert_eq!(lines.iter().map(|line| line.len()).sum::<usize>(), 2097152);
+    }
+
+    #[test]
+    fn keeps_empty_lines_and_crlf_endings() {
+        let mut lines = Vec::new();
+        run_streaming(
+            &shell("printf 'uno\\r\\n\\r\\ndos\\n'"),
+            Some(Duration::from_secs(5)),
+            |_, line| lines.push(line),
+        )
+        .unwrap();
+        assert_eq!(lines, ["uno", "", "dos"]);
     }
 
     #[test]

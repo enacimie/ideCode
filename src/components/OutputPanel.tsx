@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { memo, useEffect, useRef } from "react";
 import type { Diagnostic, OutputLine } from "../types";
 import "./OutputPanel.css";
 
@@ -13,7 +13,9 @@ type Props = {
   onTabChange: (tab: OutputTab) => void;
 };
 
-export function OutputPanel({
+// memo: escribir en el editor re-renderiza App en cada pulsación; con miles
+// de líneas de salida, este panel no debe reconstruirse si nada suyo cambió.
+export const OutputPanel = memo(function OutputPanel({
   diagnostics,
   diagnosticsStale,
   lines,
@@ -25,10 +27,19 @@ export function OutputPanel({
   const problemsLabel =
     diagnostics.length === 0 ? "Problemas" : `Problemas (${errors}/${diagnostics.length})`;
   const body = useRef<HTMLDivElement>(null);
+  // Solo seguimos la salida si el usuario está cerca del final: si ha
+  // subido a leer, no le arrastramos de vuelta en cada línea nueva.
+  const atBottomRef = useRef(true);
+
+  function handleScroll() {
+    const element = body.current;
+    if (!element) return;
+    atBottomRef.current = element.scrollHeight - element.scrollTop - element.clientHeight < 40;
+  }
 
   useEffect(() => {
     const element = body.current;
-    if (!element) return;
+    if (!element || !atBottomRef.current) return;
     element.scrollTop = element.scrollHeight;
   }, [lines, diagnostics, tab]);
 
@@ -55,7 +66,7 @@ export function OutputPanel({
         {running && <span className="running-badge">ejecutando…</span>}
       </div>
 
-      <div className="output-body" ref={body} aria-live="polite">
+      <div className="output-body" ref={body} aria-live="polite" onScroll={handleScroll}>
         {tab === "output" &&
           (lines.length === 0 ? (
             <p className="muted">La salida del programa aparecerá aquí.</p>
@@ -83,4 +94,4 @@ export function OutputPanel({
       </div>
     </section>
   );
-}
+});

@@ -5,7 +5,7 @@ mod runner;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use include_dir::{include_dir, Dir};
 use serde::Serialize;
@@ -67,6 +67,37 @@ struct ExampleInfo {
 struct RunChunk {
     stream: String,
     line: String,
+}
+
+/// Acumula la salida y la entrega por lotes (≤50 ms o 512 líneas): un
+/// programa que imprime sin parar no debe inundar la interfaz con un evento
+/// IPC y un render por línea.
+struct OutputBatcher {
+    pending: Vec<RunChunk>,
+    last_flush: Instant,
+}
+
+impl OutputBatcher {
+    fn new() -> Self {
+        OutputBatcher {
+            pending: Vec::new(),
+            last_flush: Instant::now(),
+        }
+    }
+
+    fn push(&mut self, chunk: RunChunk) -> Option<Vec<RunChunk>> {
+        self.pending.push(chunk);
+        if self.pending.len() >= 512 || self.last_flush.elapsed() >= Duration::from_millis(50) {
+            self.last_flush = Instant::now();
+            Some(std::mem::take(&mut self.pending))
+        } else {
+            None
+        }
+    }
+
+    fn flush(&mut self) -> Vec<RunChunk> {
+        std::mem::take(&mut self.pending)
+    }
 }
 
 #[derive(Serialize)]
@@ -592,23 +623,36 @@ async fn run_project(
                 .run_spec(&project, entry.as_deref(), &args)
                 .map_err(|error| error.to_string())?;
 
+            let batcher = Arc::new(Mutex::new(OutputBatcher::new()));
+            let inside = batcher.clone();
             let emitter = app.clone();
-            runner::run_streaming_cancellable(
+            let result = runner::run_streaming_cancellable(
                 &spec,
                 Some(RUN_TIMEOUT),
                 &cancel,
                 move |stream, line| {
-                    let payload = RunChunk {
+                    let chunk = RunChunk {
                         stream: match stream {
                             Stream::Stdout => "stdout".to_string(),
                             Stream::Stderr => "stderr".to_string(),
                         },
                         line,
                     };
-                    let _ = emitter.emit("run://output", payload);
+                    let mut batcher = inside.lock().unwrap_or_else(|error| error.into_inner());
+                    if let Some(batch) = batcher.push(chunk) {
+                        let _ = emitter.emit("run://output", batch);
+                    }
                 },
             )
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string());
+            let rest = batcher
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .flush();
+            if !rest.is_empty() {
+                let _ = app.emit("run://output", rest);
+            }
+            result
         })();
         if let Ok(mut current) = slot.lock() {
             *current = None;
@@ -845,6 +889,29 @@ mod tests {
         assert!(validate_new_name("../fuera.java").is_err());
         assert!(validate_new_name("sub/Clase.java").is_err());
         assert_eq!(validate_new_name("  Clase.java ").unwrap(), "Clase.java");
+    }
+
+    #[test]
+    fn output_batcher_flushes_by_size_and_time_and_drains_the_rest() {
+        let chunk = || RunChunk {
+            stream: "stdout".to_string(),
+            line: "x".to_string(),
+        };
+        let mut batcher = OutputBatcher::new();
+        for _ in 0..511 {
+            assert!(batcher.push(chunk()).is_none());
+        }
+        let batch = batcher.push(chunk()).expect("lote al llegar a 512");
+        assert_eq!(batch.len(), 512);
+
+        assert!(batcher.push(chunk()).is_none());
+        batcher.last_flush = Instant::now() - Duration::from_millis(60);
+        let batch = batcher.push(chunk()).expect("lote al pasar 50 ms");
+        assert_eq!(batch.len(), 2);
+
+        assert!(batcher.push(chunk()).is_none());
+        assert_eq!(batcher.flush().len(), 1);
+        assert!(batcher.flush().is_empty());
     }
 
     #[test]

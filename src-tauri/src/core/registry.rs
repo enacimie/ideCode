@@ -36,8 +36,9 @@ pub fn detected(root: &Path) -> Option<&'static dyn LanguageAdapter> {
     // ignorados que Project::load: node_modules o target no deben decidir
     // el lenguaje del proyecto.
     let mut counts = vec![0usize; adapters().len()];
+    // Sin límite de profundidad arbitrario: la detección debe ver exactamente
+    // los mismos archivos que Project::load.
     for entry in WalkDir::new(root)
-        .max_depth(6)
         .into_iter()
         .filter_entry(|entry| entry.depth() == 0 || !super::project::is_ignored_dir(entry))
         .filter_map(Result::ok)
@@ -132,6 +133,25 @@ mod tests {
         std::fs::write(root.join(".git").join("hook.py"), "x = 1\n").unwrap();
 
         assert_eq!(detected(&root).map(|adapter| adapter.id()), Some("java"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detection_sees_sources_at_any_depth_like_load_does() {
+        let root =
+            std::env::temp_dir().join(format!("idecode-registry-depth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut deep = root.clone();
+        for level in 0..8 {
+            deep = deep.join(format!("n{level}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("App.java"), "class App {}").unwrap();
+
+        assert_eq!(detected(&root).map(|adapter| adapter.id()), Some("java"));
+        let project = crate::core::project::Project::load(&root, &["java"]).unwrap();
+        assert_eq!(project.sources.len(), 1);
 
         let _ = std::fs::remove_dir_all(&root);
     }

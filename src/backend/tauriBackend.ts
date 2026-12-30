@@ -69,7 +69,11 @@ export const tauriBackend: Backend = {
     args: string[],
     onChunk: (chunk: RunChunk) => void,
   ): Promise<RunOutcome> {
-    const unlisten = await listen<RunChunk>("run://output", (event) => onChunk(event.payload));
+    const unlisten = await listen<RunChunk[]>("run://output", (event) => {
+      for (const chunk of event.payload) {
+        onChunk(chunk);
+      }
+    });
     try {
       return await invoke<RunOutcome>("run_project", { entry, args });
     } finally {

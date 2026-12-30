@@ -43,7 +43,11 @@ y la generación de diagramas ocurren en **Rust**; la interfaz es una capa fina 
   para desplazar, controles `+` / `−` / `Ajustar` / 100 % y ajuste automático
   del diagrama al panel.
 - Ejecución en streaming (salida y errores en vivo) con límite de tiempo,
-  botón «Detener» y limpieza del grupo de procesos completo al vencer.
+  botón «Detener» y limpieza del grupo de procesos completo al vencer. La
+  salida se entrega por lotes y el panel conserva las últimas 5000 líneas;
+  las líneas de más de 1 MiB se trocean, para que un programa que imprime
+  sin parar no congele la interfaz. El panel sigue la salida solo si estás
+  al final: si subes a leer, no te arrastra de vuelta.
 - La sesión (última carpeta, argumentos, punto de entrada y archivo activo)
   se restaura al abrir la aplicación.
 - Ejemplos integrados que se descubren solos: cualquier carpeta bajo

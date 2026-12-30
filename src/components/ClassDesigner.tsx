@@ -170,25 +170,30 @@ export function ClassDesigner({ project, onWritten, onClose }: Props) {
   useEffect(() => {
     if (tab !== "diagrama") return;
     let cancelled = false;
-    setMermaidError(null);
-    const id = `idecode-designer-${Math.random().toString(36).slice(2)}`;
-    void (async () => {
-      try {
-        const module = await import("mermaid");
-        const mermaid = module.default;
-        mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme: "neutral" });
-        const { svg } = await mermaid.render(id, buildMermaid(design));
-        if (cancelled || !previewRef.current) return;
-        previewRef.current.innerHTML = svg;
-        naturalizeSvg(previewRef.current);
-      } catch (reason) {
-        if (!cancelled) {
-          setMermaidError(messageOf(reason));
+    // Arrastrar un nodo cambia el diseño en cada movimiento del puntero;
+    // sin debounce, Mermaid se re-renderizaría decenas de veces por segundo.
+    const timer = setTimeout(() => {
+      setMermaidError(null);
+      const id = `idecode-designer-${Math.random().toString(36).slice(2)}`;
+      void (async () => {
+        try {
+          const module = await import("mermaid");
+          const mermaid = module.default;
+          mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme: "neutral" });
+          const { svg } = await mermaid.render(id, buildMermaid(design));
+          if (cancelled || !previewRef.current) return;
+          previewRef.current.innerHTML = svg;
+          naturalizeSvg(previewRef.current);
+        } catch (reason) {
+          if (!cancelled) {
+            setMermaidError(messageOf(reason));
+          }
         }
-      }
-    })();
+      })();
+    }, 250);
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
   }, [tab, design]);
 

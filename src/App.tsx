@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { backend } from "./backend";
 import { splitArgs } from "./args";
+import { appendOutputLine } from "./outputLines";
 import { ClassDesigner } from "./components/ClassDesigner";
 import { CloseDialog } from "./components/CloseDialog";
 import { ConfirmDialog } from "./components/ConfirmDialog";
@@ -341,7 +342,7 @@ export default function App() {
       await saveAll();
       const outcome = await backend.run(entry.trim() || null, splitArgs(args), (chunk) => {
         if (runIdRef.current !== runId) return;
-        setLines((current) => [...current, chunk]);
+        setLines((current) => appendOutputLine(current, chunk));
       });
       // Si el alumno abrió otro proyecto durante la ejecución, ni la salida
       // ni el aviso de la ejecución vieja pertenecen al proyecto nuevo.
